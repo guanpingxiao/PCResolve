@@ -7,17 +7,16 @@
 
 
 
+from pcresolve.flow.transfer._value_dedup import unique_values
+
+
 ## Deduplicate values while keeping their first occurrence order.
 ## 对值去重并保留首次出现的顺序。
 #
 #  @param values Values whose duplicate entries are dropped.
 #  @return Unique values in their original order.
 def _unique(values):
-    result = []
-    for value in values:
-        if value not in result:
-            result.append(value)
-    return result
+    return unique_values(values)
 
 
 ## Copy one abstract value so a branch cannot change it in place.

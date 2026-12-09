@@ -14,6 +14,7 @@ from dataclasses import replace
 
 from pcresolve.facts.program_facts import SourceSpan
 from pcresolve.facts.scope_facts import FLOW_SCOPE
+from pcresolve.flow.transfer._value_dedup import unique_values
 
 
 _CLASS_BINDING_NODE_LIMIT = 1000000
@@ -22,6 +23,7 @@ _CLASS_BINDING_IRRELEVANT_LEAVES = (
 _DECORATOR_EFFECT_NODE_LIMIT = 2000
 _CONTEXT_PROTOCOL_NODE_LIMIT = 2000
 _CONTEXT_EXIT_PATH_LIMIT = 32
+_CONTROL_PATH_LIMIT = 256
 _BUILTIN_SCOPE = replace(FLOW_SCOPE, descend_lambdas=False,
                         include_comprehension_targets=False,
                         include_except_targets=True, import_from_root=False)
@@ -95,11 +97,7 @@ def _call_span(node):
 #  @param values Iterable of comparable values.
 #  @return List of unique values in input order.
 def _unique(values):
-    result = []
-    for value in values:
-        if value not in result:
-            result.append(value)
-    return result
+    return unique_values(values)
 
 
 ## Build an environment key for invalidated source-class identity.

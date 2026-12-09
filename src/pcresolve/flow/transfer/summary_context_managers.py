@@ -19,6 +19,7 @@ from pcresolve.flow.proofs.protocols._contextmanager_instance_effects import (
     temporary_receiver_attributes as bounded_temporary_receiver_attributes,
 )
 from pcresolve.flow.transfer._summary_support import (
+    _CONTROL_PATH_LIMIT,
     _CONTEXT_EXIT_PATH_LIMIT,
     _CONTEXT_PROTOCOL_NODE_LIMIT,
     _call_key,
@@ -50,6 +51,13 @@ class ContextManagersMixin:
             if not active:
                 break
             current = _merge_env(active)
+            control_paths = current.get(self._CONTROL_PATH_KEY)
+            if (control_paths is not None
+                    and len(control_paths) > _CONTROL_PATH_LIMIT):
+                self.add_boundary('control_path_budget', node, current,
+                                  affected_scope='unknown',
+                                  path_limit=_CONTROL_PATH_LIMIT)
+                current[self._CONTROL_PATH_KEY] = control_paths[:_CONTROL_PATH_LIMIT]
             outcomes = self.statement(node, current)
             active = [e for kind, e, _, _ in outcomes if kind == 'normal']
             exits.extend(o for o in outcomes if o[0] != 'normal')

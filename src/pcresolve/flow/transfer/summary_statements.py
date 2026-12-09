@@ -42,6 +42,7 @@ from pcresolve.flow.proofs.protocols.capture_rejection_guard import (
     checks as capture_rejection_checks,
 )
 from pcresolve.flow.transfer._summary_support import (
+    _CONTROL_PATH_LIMIT,
     _attribute_write_roots,
     _call_key,
     _exception_class,
@@ -834,6 +835,21 @@ class StatementsMixin:
                 merged.insert(index, {'test': test, 'branch': branch, 'call_ids': []})
         return merged
 
+    ## Bound the ordered control-path list and record an explicit boundary.
+    ## 限制有序控制路径列表并记录显式边界。
+    #
+    #  @param env Environment whose control paths are bounded.
+    #  @param node Source node that triggered the extension.
+    #  @return None; the environment is truncated in place over budget.
+    def _bound_control_paths(self, env, node):
+        paths = env.get(self._CONTROL_PATH_KEY)
+        if paths is None or len(paths) <= _CONTROL_PATH_LIMIT:
+            return
+        self.add_boundary('control_path_budget', node, env,
+                          affected_scope='unknown',
+                          path_limit=_CONTROL_PATH_LIMIT)
+        env[self._CONTROL_PATH_KEY] = paths[:_CONTROL_PATH_LIMIT]
+
     ## Add one branch condition to every feasible path in an environment.
     ## 将一个分支条件追加到环境中的每条可行路径。
     #
@@ -846,6 +862,7 @@ class StatementsMixin:
     #  @param bool_sources Calls proved to return Boolean values.
     #  @return True when the selected branch remains feasible.
     def _extend_control_paths(self, env, test, branch, operand, inverted, proof, bool_sources):
+        self._bound_control_paths(env, test)
         paths = env.get(self._CONTROL_PATH_KEY)
         call_ids = self._condition_call_ids(operand)
         values = env.get(operand.id, []) if isinstance(operand, ast.Name) else []
@@ -942,7 +959,13 @@ class StatementsMixin:
                 if determined:
                     updated['determined_guards'] = determined
                 extended.append(updated)
-        env[self._CONTROL_PATH_KEY] = _unique(extended)
+        extended = _unique(extended)
+        if len(extended) > _CONTROL_PATH_LIMIT:
+            self.add_boundary('control_path_budget', test, env,
+                              affected_scope='unknown',
+                              path_limit=_CONTROL_PATH_LIMIT)
+            extended = extended[:_CONTROL_PATH_LIMIT]
+        env[self._CONTROL_PATH_KEY] = extended
         return bool(extended)
 
     ## Fold complementary guards when their downstream outcomes agree.
