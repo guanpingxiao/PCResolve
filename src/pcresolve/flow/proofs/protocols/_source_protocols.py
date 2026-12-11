@@ -258,7 +258,11 @@ class SourceProtocolResolver:
             self._function_namespace()
             if self.analyzer_factory is None:
                 raise ValueError('source_protocol_analysis_provider_unavailable')
-            analyzer = self.analyzer_factory(source_files=self.documents, import_roots=self.roots)
+            analyzer_options = {}
+            if self.limits.get('target_python_version') is not None:
+                analyzer_options['target_python_version'] = self.limits['target_python_version']
+            analyzer = self.analyzer_factory(source_files=self.documents, import_roots=self.roots,
+                                             **analyzer_options)
             analyzer._analysis_budget = self.budget
             analyzer._index()
             if any(analyzer.hashes.get(path) != document.sha256

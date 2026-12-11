@@ -50,7 +50,12 @@ def compare(before, current):
         if new_signature is not None:
             new_signature = new_signature.replace('pcresolve.flow.analyzer.FunctionRef',
                                                   'pcresolve.flow.FunctionRef')
-        if old_signature != new_signature:
+        # FlowAnalyzer adds one optional input without changing the frozen parameters.
+        allowed_flow_signature = (name == 'FlowAnalyzer' and isinstance(old_signature, str)
+                                  and old_signature.endswith(')')
+                                  and new_signature == old_signature[:-1]
+                                  + ', target_python_version=None)')
+        if old_signature != new_signature and not allowed_flow_signature:
             issues.append('signature')
         try:
             original = importlib.import_module(old['module'])

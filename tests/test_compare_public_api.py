@@ -6,6 +6,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('api_comparison', ROOT / 'scripts/compare_public_api.py')
@@ -22,6 +24,22 @@ def test_actual_public_api_and_legacy_modules_match_pre_refactor():
     assert len(baseline['exports']) == 19
     assert len(baseline['legacy_modules']) == 56
     assert RUNNER.compare(baseline, RUNNER.manifest()) == {}
+
+
+@pytest.mark.parametrize('signature', [
+    '(source_files=None, target_python_version=None)',
+    '(source_files=None, import_roots=None, project_root=None, return_summaries=None, '
+    'parameter_shapes=None, analysis_limits=None, support_source_protocols=False, '
+    'source_store=None, target_python_version=(3, 8, 18))',
+    '(source_files=None, import_roots=None, project_root=None, return_summaries=None, '
+    'parameter_shapes=None, analysis_limits=None, support_source_protocols=False, '
+    'source_store=None, target_python_version=None, unexpected=None)',
+])
+def test_flow_analyzer_other_signature_changes_are_reported(signature):
+    current = copy.deepcopy(RUNNER.manifest())
+    current['exports']['FlowAnalyzer']['signature'] = signature
+    differences = RUNNER.compare(_baseline(), current)
+    assert 'signature' in differences['exports']['changed']['FlowAnalyzer']['issues']
 
 
 def test_public_signature_changes_and_removed_legacy_paths_are_reported():

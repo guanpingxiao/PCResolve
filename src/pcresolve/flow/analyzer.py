@@ -242,13 +242,20 @@ class FlowAnalyzer(SourceIndexMixin, ClassFactsMixin, ProofContextMixin, FlowRun
     #  @param analysis_limits Optional cooperative resource limits for each analyze().
     #  @param support_source_protocols Opt in to separately versioned dependency protocol proofs.
     #  @param source_store Optional run-local SourceStore; reads still refresh content.
+    #  @param target_python_version Target (major, minor, micro) tuple, or None if unknown.
     #  @return None
     def __init__(self, source_files=None, import_roots=None, project_root=None,
                  return_summaries=None, parameter_shapes=None, analysis_limits=None,
-                 support_source_protocols=False, source_store=None):
+                 support_source_protocols=False, source_store=None, target_python_version=None):
         if type(support_source_protocols) is not bool:
             raise ValueError('support_source_protocols must be bool')
         self.support_source_protocols = support_source_protocols
+        if (target_python_version is not None
+                and (not isinstance(target_python_version, tuple)
+                     or len(target_python_version) != 3
+                     or any(type(part) is not int or part < 0 for part in target_python_version))):
+            raise ValueError('Target Python version must be a three-integer tuple')
+        self.target_python_version = target_python_version
         self.analysis_limits = analysis_limits
         self._analysis_budget = None
         if (source_files is None) == (project_root is None):

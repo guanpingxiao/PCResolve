@@ -766,6 +766,8 @@ class _CreationCallsRun:
                        for module, bodies in self.analyzer.module_bodies.items() for path, _ in bodies]
             reader = SourceProtocolResolver(self.analyzer.roots, budget=self.analyzer._analysis_budget,
                                             analyzer_factory=type(self.analyzer),
+                                            target_python_version=(
+                                                self.analyzer.target_python_version),
                                             ambient_documents=ambient)
             proof = reader.iterability(module, attribute)
             if self.analyzer.support_source_protocols:

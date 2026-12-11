@@ -45,6 +45,30 @@ the existing scanner. Inputs record absolute paths and SHA-256 source hashes.
 `add_files()` affects subsequent `analyze()` calls. Expansion rejects changed
 source sets; rerun analysis after adding or editing files.
 
+## Target Python version
+
+When the analyzed environment's Python version is known, pass it explicitly:
+
+```python
+analyzer = FlowAnalyzer(project_root="/sources/project",
+                        target_python_version=(3, 8, 18))
+```
+
+The value must be `None` (the default) or a tuple of three nonnegative integers
+`(major, minor, micro)`; other values raise `ValueError`. The analyzer does not
+infer the target version from the interpreter running PCResolve. With `None`,
+version-dependent branches remain unresolved by this rule.
+
+For source binding proofs, the version can select a branch of a direct
+`sys.version_info[:N]` comparison with an integer tuple, where `N` is between
+0 and 3. Supported operators are `==`, `!=`, `<`, `<=`, `>` and `>=`.
+Unsupported conditions and explicitly uncertain `sys` bindings remain
+unresolved. As with other source binding proofs, this assumes no unmodeled
+indirect module mutation or external monkeypatching; it does not prove that
+star imports cannot affect the binding. This setting is a Python API option;
+the value-flow CLI does not currently expose it. Consumers caching results
+should include the target version in their analysis configuration.
+
 ## Consumer snapshot obligations
 
 `FlowAnalysis` is immutable by convention, including its nested lists and

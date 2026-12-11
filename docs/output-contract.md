@@ -150,6 +150,7 @@ FlowAnalyzer(
     analysis_limits=None,
     support_source_protocols=False,
     source_store=None,
+    target_python_version=None,
 )
 FlowAnalyzer.analyze(entry, max_depth=1, max_functions=500,
                      max_call_contexts=2000, conditional_source_state=False,
@@ -170,6 +171,13 @@ proofs, and `source_store` can provide a shared source store. The boolean
 `max_class_effect_steps` bounds class-effect proof work. For `expand`,
 `preserve_lineage=True` requires `isolate=True`. Expansion returns a new
 snapshot and validates its source and contract dependencies.
+
+`target_python_version` optionally supplies the analyzed environment's Python
+version as a `(major, minor, micro)` tuple of nonnegative integers, for example
+`(3, 8, 18)`. Invalid values raise `ValueError`. It enables source binding
+analysis to select supported `sys.version_info` branches; `None` leaves them
+unresolved. See [target Python version](value-flow.md#target-python-version)
+for the supported conditions and assumptions.
 
 `FlowAnalysis.to_dict()` emits `schema_version="flow-0.2"` with `entry`,
 `inputs`, `functions`, `calls`, and `boundaries`. `find_calls()` and

@@ -9,6 +9,7 @@
 
 import ast
 import copy
+import operator
 
 from pcresolve.flow.proofs.namespaces.modules._export_lists import ExportListResolver, _OpenExports, implicit_submodule
 from pcresolve.facts.import_facts import import_facts, resolve_relative_module
@@ -20,6 +21,98 @@ from pcresolve.frontend.source_snapshot import FLOW_SOURCE
 #  No target module is imported. Decorators and execution fields need other proofs.
 ## 通过有界模块绑定路径选择源码函数声明；不会导入目标模块。
 class SourceBindingResolver(ExportListResolver):
+    ## Configure an optional target interpreter version for source conditions.
+    ## 配置用于源码条件判断的可选目标解释器版本。
+    #
+    #  @param import_roots Source import roots.
+    #  @param target_python_version Target interpreter version, or None when unknown.
+    #  @param args Existing positional source binding limits.
+    #  @param options Existing keyword source binding limits.
+    #  @return None.
+    def __init__(self, import_roots, *args, target_python_version=None, **options):
+        super().__init__(import_roots, *args, **options)
+        if (target_python_version is not None
+                and (not isinstance(target_python_version, tuple)
+                     or len(target_python_version) != 3
+                     or any(type(part) is not int or part < 0 for part in target_python_version))):
+            raise ValueError('Target Python version must be a three-integer tuple')
+        self.target_python_version = target_python_version
+
+    ## Determine version branches for direct sys imports under source-binding assumptions.
+    ## 在源码绑定假设下，使用 sys 直接导入判断版本分支。
+    #
+    #  @param document Source module snapshot.
+    #  @return Mapping of if nodes to their determined truth values.
+    def _version_branches(self, document):
+        if self.target_python_version is None:
+            return {}
+        tree = document.tree
+        nodes = list(ast.walk(tree))
+        imports = {item.asname or 'sys': node.lineno for node in tree.body
+                   if isinstance(node, ast.Import) for item in node.names if item.name == 'sys'}
+        aliases = set(imports)
+        parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+        for node in nodes:
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                aliases.discard(node.id)
+            if isinstance(node, ast.ExceptHandler) and node.name:
+                aliases.discard(node.name)
+            if isinstance(node, (getattr(ast, 'MatchAs', ()), getattr(ast, 'MatchStar', ()))):
+                if node.name:
+                    aliases.discard(node.name)
+            if isinstance(node, getattr(ast, 'MatchMapping', ())) and node.rest:
+                aliases.discard(node.rest)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                aliases.discard(node.name)
+            if isinstance(node, ast.arg):
+                aliases.discard(node.arg)
+            if (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+                    and not (isinstance(parents.get(node), ast.Attribute)
+                             and parents[node].value is node)):
+                aliases.discard(node.id)
+            if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                    and isinstance(node.ctx, (ast.Store, ast.Del))):
+                aliases.discard(node.value.id)
+            if isinstance(node, ast.Call):
+                for argument in (*node.args, *(item.value for item in node.keywords)):
+                    if isinstance(argument, ast.Name):
+                        aliases.discard(argument.id)
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for item in node.names:
+                    if not (isinstance(node, ast.Import) and item.name == 'sys'):
+                        aliases.discard(item.asname or item.name.split('.')[0])
+        comparisons = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
+                       ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
+        branches = {}
+        for node in nodes:
+            if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
+                continue
+            test = node.test
+            if len(test.ops) != 1 or len(test.comparators) != 1:
+                continue
+            value = test.left
+            if not (isinstance(value, ast.Subscript) and isinstance(value.slice, ast.Slice)
+                    and value.slice.lower is None and value.slice.step is None
+                    and isinstance(value.slice.upper, ast.Constant)
+                    and type(value.slice.upper.value) is int
+                    and 0 <= value.slice.upper.value <= 3):
+                continue
+            attr = value.value
+            if not (isinstance(attr, ast.Attribute) and attr.attr == 'version_info'
+                    and isinstance(attr.value, ast.Name) and attr.value.id in aliases
+                    and imports[attr.value.id] < node.lineno):
+                continue
+            target = test.comparators[0]
+            if not (isinstance(target, ast.Tuple) and all(
+                    isinstance(item, ast.Constant) and type(item.value) is int
+                    for item in target.elts)):
+                continue
+            compare = comparisons.get(type(test.ops[0]))
+            if compare is not None:
+                branches[node] = compare(self.target_python_version[:value.slice.upper.value],
+                                         tuple(item.value for item in target.elts))
+        return branches
+
     ## Capture syntax locations and declaration guards for source binding proofs.
     ## 收集源码绑定证明所需的位置与声明防护信息。
     #
@@ -126,9 +219,72 @@ class SourceBindingResolver(ExportListResolver):
                      for head in aliases.get(node.id, ())}
                     if isinstance(node, ast.Name) else set())
 
-        # Scan every syntax node because reflective access can escape ordinary bindings.
-        # 逐个检查语法节点，防止反射式访问绕过普通绑定分析。
+        ## Recognize supported function shapes whose body is deferred during module initialization.
+        ## 识别模块初始化期间函数体延迟执行的受支持结构。
+        #
+        #  @param node Dynamic operation inside a function body.
+        #  @return True for an unreferenced top-level function or a deferred factory result.
+        def deferred_nested_operation(node):
+            enclosing = []
+            current = node
+            while current in parents:
+                current = parents[current]
+                if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    enclosing.append(current)
+            if len(enclosing) == 1 and isinstance(enclosing[0], ast.FunctionDef):
+                function = enclosing[0]
+                current = node
+                while current in parents and parents[current] is not function:
+                    current = parents[current]
+                return (parents.get(function) is document.tree and current in function.body
+                        and not function.decorator_list
+                        and not any(isinstance(other, ast.Name) and other.id == function.name
+                                    for other in ast.walk(document.tree)))
+            if (len(enclosing) != 2 or not all(isinstance(item, ast.FunctionDef)
+                                                for item in enclosing)):
+                return False
+            inner, outer = enclosing
+            current = node
+            while current in parents and parents[current] is not inner:
+                current = parents[current]
+            if (parents.get(outer) is not document.tree or inner not in outer.body
+                    or current not in inner.body or outer.decorator_list or inner.decorator_list):
+                return False
+            for candidate in ast.walk(outer):
+                if isinstance(candidate, ast.Name) and candidate.id == inner.name:
+                    if not (isinstance(candidate.ctx, ast.Load)
+                            and isinstance(parents.get(candidate), ast.Return)):
+                        return False
+            for candidate in ast.walk(document.tree):
+                if not (isinstance(candidate, ast.Name) and candidate.id == outer.name):
+                    continue
+                call = parents.get(candidate)
+                if (isinstance(candidate.ctx, ast.Load) and isinstance(call, ast.Call)
+                        and call.func is candidate and isinstance(parents.get(call), ast.Expr)
+                        and parents.get(parents[call]) is document.tree):
+                    continue
+                current = candidate
+                child = None
+                while current in parents and parents[current] is not document.tree:
+                    child, current = current, parents[current]
+                if not (isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and not current.decorator_list and child in current.body
+                        and not any(isinstance(other, ast.Name) and other.id == current.name
+                                    for other in ast.walk(document.tree))):
+                    return False
+            return True
+
+        branches = self._version_branches(document)
+        excluded = set()
+        for statement, truth in branches.items():
+            for child in statement.orelse if truth else statement.body:
+                excluded.update(ast.walk(child))
+
+        # Scan syntax except proven-dead version branches; reflection can escape bindings.
+        # 检查确定不可达版本分支之外的语法，防止反射式访问绕过绑定分析。
         for node in ast.walk(document.tree):
+            if node in excluded:
+                continue
             self.charge()
             if isinstance(node, ast.Global) and {name, '__getattr__'} & set(node.names):
                 raise _OpenExports('source_binding_runtime_global_write', module, node)
@@ -143,6 +299,8 @@ class SourceBindingResolver(ExportListResolver):
                                'builtins.exec', 'builtins.eval', 'builtins.__import__'}:
                     raise _OpenExports('source_binding_namespace_capability', module, node)
                 if node.id in ('exec', 'eval', 'locals', 'vars', '__import__', '__builtins__'):
+                    if node.id == 'exec' and deferred_nested_operation(node):
+                        continue
                     raise _OpenExports('source_binding_dynamic_namespace', module, node)
                 if node.id == 'globals':
                     call = parents.get(node)
@@ -288,10 +446,14 @@ class SourceBindingResolver(ExportListResolver):
                 if isinstance(statement, ast.Raise):
                     return []
                 if isinstance(statement, ast.If) and self._touches(statement, name):
-                    # Keep both branches: a declaration on only one path is conditional.
-                    # 两个分支都要保留；仅在单一路径声明的名称仍是条件绑定。
+                    # Keep both branches when the version condition is not determined.
+                    # 版本条件无法确定时保留两个分支。
                     branches = []
-                    for label, suite in (('if', statement.body), ('else', statement.orelse)):
+                    truth = version_branches.get(statement)
+                    suites = (('if', statement.body), ('else', statement.orelse))
+                    if truth is not None:
+                        suites = (suites[0] if truth else suites[1],)
+                    for label, suite in suites:
                         conditioned = [{**state, 'conditions': state['conditions'] + [{
                             'branch': label, 'evidence': self._span(module, statement.test)}]}
                             for state in states]
@@ -348,6 +510,7 @@ class SourceBindingResolver(ExportListResolver):
                     raise _OpenExports('source_binding_path_budget', module, statement)
             return states
 
+        version_branches = self._version_branches(document)
         result = evaluate(document.tree.body,
                           [{'value': None, 'fallback': False, 'conditions': [], 'imports': []}])
         self.selecting.remove(key)

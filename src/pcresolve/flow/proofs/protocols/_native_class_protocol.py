@@ -26,7 +26,8 @@ from pcresolve.facts.scope_facts import statement_scope_facts
 #  @param name Public helper name to resolve.
 #  @return Re-export evidence for a unique source binding, or None.
 def _public_helper_export(reader, module, name):
-    binding_reader = SourceBindingResolver(reader.roots, budget=reader.budget)
+    binding_reader = SourceBindingResolver(reader.roots, budget=reader.budget,
+        target_python_version=reader.limits.get('target_python_version'))
     binding = binding_reader.resolve(module, name)
     if (binding is None or binding.get('status') != 'unique_declaration_when_lookup_succeeds'
             or not binding.get('paths') or not binding.get('export_constructions')):
@@ -153,7 +154,8 @@ def iterability_query(analyzer, caller, expression):
         ambient = [(owner, analyzer._source_snapshot.documents[path])
                    for owner, bodies in analyzer.module_bodies.items() for path, _ in bodies]
         reader = SourceProtocolResolver(analyzer.roots, budget=analyzer._analysis_budget,
-            analyzer_factory=type(analyzer), ambient_documents=ambient)
+            analyzer_factory=type(analyzer), ambient_documents=ambient,
+            target_python_version=analyzer.target_python_version)
         export = None
         if not analyzer._definition_index.find(module, name):
             reader.documents, reader.module_names = {}, {}
