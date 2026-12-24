@@ -123,6 +123,10 @@ class Resolver:
         targets = []
         for cls in classes:
             body = self.data.bodies[cls]
+            # The defining scope can replace a member before another module imports it.
+            # 其他模块导入类之前，定义作用域可能已替换成员。
+            if (cls.qualname.split('.')[-1], name) in body.parent.writes:
+                return (), 'shadowed'
             if name in body.blocked or name in body.imports:
                 return (), 'shadowed'
             if name not in body.children:

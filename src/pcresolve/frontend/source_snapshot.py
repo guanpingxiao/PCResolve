@@ -115,12 +115,12 @@ class SourceStore:
                 path, encoding=policy.encoding)
             with reader as stream:
                 text = stream.read()
-            if budget is not None:
-                budget.checkpoint(force=True)
-        except (OSError, UnicodeError, SyntaxError) as error:
+        except (OSError, UnicodeError, SyntaxError, LookupError) as error:
             self._cache.pop(path, None)
             self._cache_policies.pop(path, None)
             return SourceDocument(path, error=error.with_traceback(None), error_stage='read')
+        if budget is not None:
+            budget.checkpoint(force=True)
 
         # Reuse a tree only when both content and syntax compatibility permit it.
         # 仅在内容相同且语法策略兼容时复用语法树。
