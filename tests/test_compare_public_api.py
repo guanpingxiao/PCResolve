@@ -72,3 +72,12 @@ def test_unimportable_legacy_module_is_reported(monkeypatch):
     monkeypatch.setattr(RUNNER.importlib, 'import_module', fail_one)
     differences = RUNNER.compare(baseline, current)
     assert 'single_file' in differences['legacy_modules']['changed']
+
+
+def test_experimental_callgraph_signature_and_unrelated_additions_are_checked():
+    current = RUNNER.manifest()
+    current['exports']['CallGraphAnalyzer']['signature'] = '(changed)'
+    current['exports']['unexpected'] = {}
+    diff = RUNNER.compare(_baseline(), current)['exports']
+    assert diff['added'] == ['unexpected']
+    assert diff['changed']['CallGraphAnalyzer']['issues'] == ['signature']

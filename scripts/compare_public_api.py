@@ -37,7 +37,14 @@ def manifest():
 def compare(before, current):
     """Compare pre-refactor exports and verify actual legacy module identities."""
     differences = {}
-    old_exports, new_exports = before['exports'], current['exports']
+    # Keep the historical manifest frozen and validate the new export separately.
+    # 保持历史清单不变，同时校验新增入口的签名和导入身份。
+    old_exports, new_exports = before['exports'].copy(), current['exports']
+    old_exports.setdefault('CallGraphAnalyzer', {
+        'module': 'pcresolve.callgraph.analyzer',
+        'qualname': 'CallGraphAnalyzer',
+        'signature': '(project_root, *, source_files=None, import_roots=None, limits=None)',
+    })
     missing = sorted(set(old_exports) - set(new_exports))
     added = sorted(set(new_exports) - set(old_exports))
     changed = {}

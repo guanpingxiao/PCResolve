@@ -36,14 +36,15 @@ del _register_legacy_imports
 _FLOW_EXPORTS = {'FlowAnalyzer', 'FunctionRef', 'FlowAnalysis', 'FlowCall'}
 
 
-## Resolve an experimental flow export or a requested legacy module lazily.
-## 按需解析实验性数据流导出或旧版模块。
+## Resolve an experimental export or a requested legacy module lazily.
+## 按需解析实验性导出或旧版模块。
 #
 #  @param name Requested module attribute.
 #  @return Public export or legacy module object.
 def __getattr__(name):
-    if name in _FLOW_EXPORTS:
-        module = _import_module('pcresolve.flow')
+    if name == 'CallGraphAnalyzer' or name in _FLOW_EXPORTS:
+        package = 'pcresolve.flow' if name in _FLOW_EXPORTS else 'pcresolve.callgraph'
+        module = _import_module(package)
         value = getattr(module, name)
         globals()[name] = value
         return value
@@ -60,11 +61,13 @@ def __getattr__(name):
 #
 #  @return Sorted package attribute names.
 def __dir__():
-    return sorted(set(globals()) | set(_legacy_names_for(__name__)) | _FLOW_EXPORTS)
+    lazy = _FLOW_EXPORTS | {'CallGraphAnalyzer'}
+    return sorted(set(globals()) | set(_legacy_names_for(__name__)) | lazy)
 
 __all__ = [
     "AnalysisLimits",
     "AnalysisLimitExceeded",
+    "CallGraphAnalyzer",
     "FlowAnalyzer",
     "FunctionRef",
     "FlowAnalysis",

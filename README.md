@@ -144,6 +144,46 @@ flow = analyzer.analyze(
 )
 ```
 
+### Experimental call graph (Python only)
+
+Build once to inspect explicit calls inside named functions and methods, including
+async and nested definitions. For a repository with a `src/` layout, select the
+source directory as the project and import root.
+
+```python
+from pcresolve import CallGraphAnalyzer
+
+graph = CallGraphAnalyzer("/path/to/repo/src").build()
+edges = [(site.caller.fqn, site.span, target.callee.fqn, target.binding)
+         for site, target in graph.iter_edges()]
+gaps = [site for site in graph.callsites if site.status == "unresolved"]
+```
+
+The default scan includes tests and private modules. Pass `source_files` for an
+exact subset (an empty list selects nothing) and `import_roots` for ordered
+module roots. Relative inputs use `project_root`. Every file must lie under the
+project and an import root. Each build takes a fresh snapshot. Optional `limits`
+accepts `AnalysisLimits`. Inspect `graph.diagnostics` for coverage gaps.
+
+Models are available from `pcresolve.callgraph`. Definitions include isolated
+functions. Each call site has zero, one or multiple internal targets
+(`unresolved`, `resolved`, `ambiguous`). Binding belongs to each target.
+`instance` and `class` supply an implicit first argument, `none` supplies none,
+and `unknown` leaves the convention open. A unique target can have unknown binding.
+
+Use the caller and full call span to locate a call in the same snapshot. Paths
+are project-relative with POSIX separators. Lines start at one and UTF-8 byte
+columns at zero, with an exclusive end. Check `graph.source_hashes` against the
+SHA-256 of the UTF-8 encoded text read by `tokenize.open` before reusing locations.
+Reject missing end positions, ambiguous matches and stale source.
+
+Lookup covers lexical functions, explicit imports and direct class members.
+`lexical_receiver` identifies a first-parameter lookup in the defining class.
+Overrides, inherited dispatch, arbitrary objects and factory results can leave
+gaps. Constructor calls do not synthesize edges to initialization methods.
+Module and class bodies, decorators, defaults, annotations and lambda bodies
+are excluded. Missing edges cannot establish that a target is unreachable.
+
 ### Performance controls
 
 Optional resource controls apply to ownership and value-flow analysis:

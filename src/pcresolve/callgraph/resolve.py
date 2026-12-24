@@ -1,0 +1,224 @@
+## @package pcresolve.callgraph.resolve
+#  Resolve call targets and implicit arguments.
+#
+#
+#  Combine lexical evidence with bounded lookups in the shared definition index.
+#  结合词法证据和共享定义索引中的有界查询解析调用。
+
+
+
+import ast
+from typing import Iterable
+
+from pcresolve.facts.call_resolution import Candidates, DefinitionIndex
+
+from .collect import Collection, Pending, Scope
+from .model import CallSite, CallTarget
+
+
+## Sort source records with missing end positions after exact ones.
+## 按源码位置排序，缺失结束位置的记录排在同起点精确记录之后。
+#
+#  @param item Definition or call site.
+#  @return Stable source key.
+def source_key(item):
+    span = item.span
+    return (span.file_path, span.lineno, span.col_offset, span.end_lineno is None,
+            span.end_lineno or 0, span.end_col_offset or 0, getattr(item, 'qualname', ''))
+
+
+## Collapse duplicate targets without choosing between conflicting bindings.
+## 合并重复目标，绑定证据冲突时保留不确定性。
+#
+#  @param targets Candidate stream.
+#  @return Ordered unique targets.
+def merge_targets(targets: Iterable[CallTarget]) -> tuple[CallTarget, ...]:
+    bindings = {}
+    for target in targets:
+        if bindings.setdefault(target.callee, target.binding) != target.binding:
+            bindings[target.callee] = 'unknown'
+    return tuple(CallTarget(d, bindings[d]) for d in sorted(bindings, key=source_key))
+
+
+## Find the closest lexical binding, skipping class dictionaries.
+## 查找最近词法绑定，跳过类命名空间。
+#
+#  @param scope Caller scope.
+#  @param name Root name.
+#  @return Binding scope if present.
+def _binding(scope: Scope, name: str):
+    while scope:
+        if scope.kind != 'class' and (
+                name in scope.bound or name in scope.blocked or name in scope.children
+                or name in scope.imports or scope.wildcard_blocks(name)):
+            return scope
+        scope = scope.parent
+    return None
+
+
+## Resolve one build without traversing any callee body.
+## 解析单次构图中的调用，不沿边展开被调用方。
+class Resolver:
+    ## Prepare stable imports and exclude conflicted module bindings.
+    ## 建立稳定导入表并排除有冲突的模块绑定。
+    #
+    #  @param data Collected module and body facts.
+    #  @return None
+    def __init__(self, data: Collection):
+        self.data = data
+        self.index = DefinitionIndex(data.records)
+        for body in data.bodies.values():
+            if body.kind != 'function' or body.parent.kind != 'class':
+                continue
+            decorator = {'class': 'classmethod', 'none': 'staticmethod'}.get(body.descriptor)
+            if decorator and (decorator in body.parent.children or decorator in body.parent.imports
+                              or decorator in body.parent.blocked
+                              or _binding(body.parent.parent, decorator)):
+                body.descriptor = 'unknown'
+                body.receiver = ''
+        self.imports = {name: roots[0].imports for name, roots in data.modules.items()
+                        if len(roots) == 1}
+
+    ## Reject ambiguous re-exports and missing alternatives in duplicate modules.
+    ## 阻断冲突的再导出，以及重名模块中仅部分存在的目标。
+    #
+    #  @param qualified Import-backed name.
+    #  @return Whether lookup can safely proceed.
+    def _stable(self, qualified):
+        module, _, name = qualified.rpartition('.')
+        roots = self.data.modules.get(module, ())
+        kinds = set()
+        for root in roots:
+            if name in root.blocked or root.wildcard_blocks(name):
+                return False
+            if len(roots) > 1 and name not in root.children:
+                return False
+            kinds.update(self.data.bodies[d].kind for d in root.children.get(name, ()))
+        return len(kinds) <= 1
+
+    ## Look up a module-level symbol through explicit imports only.
+    ## 仅沿显式导入查找模块级符号。
+    #
+    #  @param path Qualified import name.
+    #  @param kind Definition category.
+    #  @return Module-level candidates or a boundary.
+    def _imported(self, path, kind):
+        found = self.index.qualified_candidates(
+            [path], self.imports, kind=kind, qualified_guard=self._stable)
+        if not found.matches:
+            return found
+        # A dotted import must not accidentally expose a nested function.
+        # 点分导入路径不能意外命中函数内部的定义。
+        matches = tuple(d for d in found.matches if self.data.bodies[d].parent.kind == 'module')
+        return Candidates(matches, '' if matches else 'missing')
+
+    ## Resolve a direct member for every possible class.
+    ## 为每个可能的类解析其直接成员。
+    #
+    #  @param classes Class definitions.
+    #  @param name Member name.
+    #  @param instance Whether access goes through an instance.
+    #  @return Targets and optional boundary.
+    def _members(self, classes, name, instance):
+        targets = []
+        for cls in classes:
+            body = self.data.bodies[cls]
+            if name in body.blocked or name in body.imports:
+                return (), 'shadowed'
+            if name not in body.children:
+                return (), 'dynamic_receiver'
+            for callee in body.children[name]:
+                method = self.data.bodies[callee]
+                if method.kind != 'function':
+                    return (), 'unknown'
+                # A property call invokes the getter's result, not the getter itself.
+                # 属性调用的目标是取值结果，不能直接连到取值函数。
+                if method.descriptor == 'property':
+                    return (), 'dynamic_receiver'
+                # Explicit class access leaves an ordinary first argument unbound.
+                # 通过类显式访问普通方法时，首参由调用者提供。
+                binding = method.descriptor
+                if binding == 'instance' and not instance:
+                    binding = 'none'
+                targets.append(CallTarget(callee, binding))
+        return targets, None
+
+    ## Distinguish imported functions from methods of imported classes.
+    ## 区分导入的函数和导入类的方法。
+    #
+    #  @param prefix Import target.
+    #  @param attrs Remaining attributes.
+    #  @return Targets and optional reason.
+    def _external(self, prefix, attrs):
+        path = '.'.join([prefix] + attrs)
+        if attrs and path.rpartition('.')[0] not in self.data.modules:
+            classes = self._imported(path.rpartition('.')[0], 'class')
+            if classes.matches:
+                return self._members(classes.matches, attrs[-1], False)
+            if classes.reason != 'missing':
+                return (), classes.reason
+        found = self._imported(path, 'function')
+        if found.matches:
+            return self._functions(found.matches)
+        if found.reason != 'missing':
+            return (), found.reason
+        return (), 'unknown' if path.rpartition('.')[0] in self.data.modules else 'outside_scope'
+
+    ## Reject calls that might construct a class rather than invoke a function.
+    ## 如果可能调用类构造器，则不将调用判定为普通函数调用。
+    #
+    #  @param definitions Visible definitions.
+    #  @return Targets and optional reason.
+    def _functions(self, definitions):
+        if any(self.data.bodies[d].kind != 'function' for d in definitions):
+            return (), 'unknown'
+        return [CallTarget(d, 'none') for d in definitions], None
+
+    ## Resolve a name and its attribute chain within the caller's lexical context.
+    ## 在调用方的词法环境内解析名称及属性链。
+    #
+    #  @param call Pending call site.
+    #  @return Targets and optional reason.
+    def _lookup(self, call):
+        expr, attrs = call.func, []
+        while isinstance(expr, ast.Attribute):
+            attrs.append(expr.attr)
+            expr = expr.value
+        attrs.reverse()
+        if not isinstance(expr, ast.Name):
+            return (), 'dynamic_receiver' if attrs else 'unknown'
+        name = expr.id
+        if name in call.hidden:
+            return (), 'shadowed'
+        scope = _binding(call.scope, name)
+        if not scope:
+            return (), 'dynamic_receiver' if attrs else 'unknown'
+        if attrs and ((name, attrs[0]) in call.scope.writes or (name, attrs[0]) in scope.writes):
+            return (), 'shadowed'
+        if scope.receiver == name and len(attrs) == 1:
+            targets, reason = self._members(
+                [scope.parent.owner], attrs[0], scope.descriptor == 'instance')
+            return targets, reason or 'lexical_receiver'
+        if name in scope.blocked or scope.wildcard_blocks(name):
+            return (), 'dynamic_receiver' if attrs else 'shadowed'
+        if name in scope.imports:
+            return self._external(scope.imports[name], attrs)
+        definitions = scope.children.get(name, ())
+        if not definitions:
+            return (), 'shadowed'
+        if not attrs:
+            return self._functions(definitions)
+        if len(attrs) == 1 and all(self.data.bodies[d].kind == 'class' for d in definitions):
+            return self._members(definitions, attrs[0], False)
+        return (), 'dynamic_receiver'
+
+    ## Emit exactly one site, even when no candidate is supported.
+    ## 每处调用仅生成一条记录，无候选时也保留。
+    #
+    #  @param call Collected call.
+    #  @return Public site without syntax references.
+    def resolve(self, call: Pending) -> CallSite:
+        targets, reason = self._lookup(call)
+        merged = merge_targets(targets)
+        status = 'ambiguous' if len(merged) > 1 else 'resolved' if merged else 'unresolved'
+        return CallSite(call.scope.owner, call.span, merged, status, reason)

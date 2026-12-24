@@ -24,6 +24,7 @@ class SourceReadPolicy:
     ## Encoding name, or 'tokenize' for Python's declared source encoding.
     encoding: str
     legacy_keyword_attributes: bool = False
+    capture_parser_recursion: bool = False
 
 
 OWNERSHIP_SOURCE = SourceReadPolicy('utf-8')
@@ -80,7 +81,15 @@ class SourceStore:
         paths = tuple(files)
         documents, next_cache = {}, {}
         for path in paths:
-            document = self.read_document(path, policy, budget)
+            try:
+                document = self.read_document(path, policy, budget)
+            except RecursionError as error:
+                # Only opt-in consumers accept a parser depth failure as a file gap.
+                # 仅对明确允许的使用方，将解析深度异常记录为文件缺口。
+                if not policy.capture_parser_recursion:
+                    raise
+                document = SourceDocument(path, error=error.with_traceback(None),
+                                          error_stage='parse')
             documents[path] = document
             if document.error_stage != 'read':
                 next_cache[path] = document
