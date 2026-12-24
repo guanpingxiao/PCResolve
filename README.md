@@ -182,18 +182,23 @@ Reject missing end positions, ambiguous matches and stale source.
 Lookup covers lexical functions, explicit imports, direct class members,
 static C3 inheritance and zero-argument `super()` in supported methods.
 `lexical_receiver` identifies a first-parameter lookup in the defining class.
-Known subclass overrides make lexical dispatch a candidate. The graph retains
-the lexical target without enumerating subclasses. Incomplete hierarchies,
+Known subclass overrides make lexical dispatch a candidate. In multiple
+inheritance, a sibling can change lookup for `self` or `cls`. For `super()`,
+only changes after the defining class can affect the target. The graph retains
+the lexical target without adding subclass targets. Incomplete hierarchies,
 arbitrary objects and factory results can leave gaps.
 An internal class call can resolve to both `__new__` (implicit class) and
 `__init__` (implicit instance), in that order at the same location. These are
 distinct stages. A custom allocator can return a different type, so the edges
 do not guarantee that both stages run. Explicit calls such as `C.__new__(C)`
-use the binding of the actual expression.
+use the binding of the actual expression. An undecorated `__new__` with an
+intact first positional parameter supports `super().__new__(cls)` with no
+implicit argument. Initialization assumes a conventional instance method.
 Instance lookup supports `Worker().run()` and a single direct assignment such
 as `worker: Worker = Worker()` before `worker.run()` in the same statement list.
 Custom `__new__` makes subsequent inferred method dispatch a candidate.
-Variable aliases, branch joins and interprocedural return inference are excluded.
+Variable aliases, branch joins, instance attributes written by constructors
+and interprocedural return inference are excluded.
 Module and class bodies, decorators, defaults, annotations and lambda bodies
 are excluded. Missing edges cannot establish that a target is unreachable.
 

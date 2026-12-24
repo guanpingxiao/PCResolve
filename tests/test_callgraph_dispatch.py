@@ -98,6 +98,88 @@ class B(A):
         [], [('api.A.m', 'instance')], [], [('api.A.c', 'class')]] + [[]] * 10
 
 
+def test_allocator_super_preserves_explicit_and_implicit_binding(tmp_path):
+    graph = _build(tmp_path, """class A:
+    def __new__(cls): return object.__new__(cls)
+class B(A):
+    def __new__(subtype, /): return super().__new__(subtype)
+def api(): B(), B.__new__(B)
+""")
+    assert _edges(graph) == [
+        [], [], [('api.A.__new__', 'none')], [('api.B.__new__', 'class')],
+        [('api.B.__new__', 'none')]]
+    assert [s.status for s in graph.callsites] == ['unresolved'] * 2 + ['resolved'] * 3
+    assert graph.callsites[2].caller.qualname == 'B.__new__'
+
+
+def test_allocator_super_requires_a_trusted_positional_argument(tmp_path):
+    graph = _build(tmp_path, """class A:
+    def __new__(cls): pass
+class Missing(A):
+    def __new__(): super().__new__(A)
+class Rebound(A):
+    def __new__(cls): cls = other; super().__new__(cls)
+class Masked(A):
+    def __new__(cls, super): super().__new__(cls)
+class Wrapped(A):
+    @wrapper
+    def __new__(cls): super().__new__(cls)
+class Explicit(A):
+    def __new__(cls): super(Explicit, cls).__new__(cls)
+""")
+    assert _edges(graph) == [[]] * 10
+
+
+@pytest.mark.parametrize('bases, super_status', [
+    ('B, C', 'candidate'), ('C, B', 'resolved'),
+])
+def test_mixed_mro_tracks_receiver_and_super_separately(tmp_path, bases, super_status):
+    graph = _build(tmp_path, f"""class A:
+    def m(self): pass
+    @classmethod
+    def c(cls): pass
+class B(A):
+    def run(self): self.m(), super().m(), B.m(self)
+    @classmethod
+    def run_class(cls): cls.c(), super().c()
+class C(A):
+    def m(self): pass
+    @classmethod
+    def c(cls): pass
+class D({bases}): pass
+""")
+    method = [('api.A.m', 'instance')]
+    cls = [('api.A.c', 'class')]
+    assert _edges(graph) == [method, [], method, [('api.A.m', 'none')], cls, [], cls]
+    assert [s.status for s in graph.callsites] == [
+        'candidate', 'unresolved', super_status, 'resolved',
+        'candidate', 'unresolved', super_status]
+    assert all(s.reason == 'known_override' for s in graph.callsites if s.status == 'candidate')
+
+
+def test_interposed_member_only_affects_lookups_that_reach_it(tmp_path):
+    graph = _build(tmp_path, """class Root:
+    def m(self): pass
+    def n(self): pass
+class Base(Root):
+    def n(self): pass
+class B(Base):
+    def m(self): pass
+    def run(self): self.m(), super().m(), self.n(), super().n()
+class C(Root):
+    def m(self): pass
+    def n(self): pass
+class D(B, C): pass
+class E(D):
+    def n(self): pass
+""")
+    n = [('api.Base.n', 'instance')]
+    assert _edges(graph) == [
+        [('api.B.m', 'instance')], [], [('api.Root.m', 'instance')], n, [], n]
+    assert [s.status for s in graph.callsites] == [
+        'resolved', 'unresolved', 'candidate', 'candidate', 'unresolved', 'resolved']
+
+
 def test_open_or_invalid_mro_and_direct_member_priority(tmp_path):
     graph = _build(tmp_path, """class A:
     def f(self): pass

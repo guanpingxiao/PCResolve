@@ -84,7 +84,7 @@ class Resolver:
         self.data = data
         self.index = DefinitionIndex(data.records)
         for body in data.bodies.values():
-            if body.kind != 'function' or body.parent.kind != 'class':
+            if body.kind != 'function' or body.parent.kind != 'class' or body.implicit_new:
                 continue
             decorator = {'class': 'classmethod', 'none': 'staticmethod'}.get(body.descriptor)
             if decorator and (decorator in body.parent.children or decorator in body.parent.imports
@@ -242,7 +242,8 @@ class Resolver:
             methods, boundary = self.hierarchy.find(context, body, name, skip)
             if not methods:
                 return Lookup(reason='shadowed' if boundary == 'shadowed' else 'dynamic_receiver')
-            if lexical and name in self.hierarchy.overrides.get(body, ()):
+            overrides = self.hierarchy.super_overrides if skip else self.hierarchy.overrides
+            if (lexical or skip) and name in overrides.get(body, ()):
                 reason = 'known_override'
             for method in methods:
                 # Explicit class access leaves an ordinary first argument unbound.
@@ -338,7 +339,7 @@ class Resolver:
             return Lookup(reason='dynamic_receiver' if attrs else 'unknown')
         if attrs and ((name, attrs[0]) in call.scope.writes or (name, attrs[0]) in scope.writes):
             return Lookup(reason='shadowed')
-        if scope.receiver == name and len(attrs) == 1:
+        if scope.receiver == name and not scope.implicit_new and len(attrs) == 1:
             return self._members(call.scope, [scope.parent.owner], attrs[0],
                                  scope.descriptor == 'instance', lexical=True)
         if (scope is call.scope and len(attrs) == 1 and name in scope.instances

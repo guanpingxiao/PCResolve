@@ -57,6 +57,7 @@ class Hierarchy:
         self.bodies = data.bodies
         self.orders = {OBJECT: (OBJECT,)}
         self.overrides = defaultdict(set)
+        self.super_overrides = defaultdict(set)
         self.custom_protocol = set()
         self.budget = budget
         self.cache = {}
@@ -91,6 +92,8 @@ class Hierarchy:
                 if order:
                     budget.checkpoint(len(order))
                     self.orders[body] = (body,) + order
+                    if len(bases) > 1:
+                        self._mixed_overrides(order)
                     for base in order[:-1]:
                         self.overrides[base].update(body.children)
                         self.overrides[base].update(body.blocked)
@@ -101,6 +104,36 @@ class Hierarchy:
                 pending[child] -= 1
                 if not pending[child]:
                     ready.append(child)
+
+    ## Mark changes to lexical dispatch caused by a merged ancestor order.
+    ## 标记合并后的祖先顺序对词法分派的影响。
+    #
+    #  @param order Merged ancestors ending with the object sentinel.
+    #  @return None
+    def _mixed_overrides(self, order):
+        # Earlier siblings can intercept self/cls, but super starts after the lexical class.
+        # 排在前面的兄弟类可拦截 self/cls 调用，super 则从词法类之后查找。
+        earlier = set()
+        for base in order[:-1]:
+            self.budget.checkpoint(1 + len(earlier))
+            self.overrides[base].update(earlier)
+            earlier.update(base.children)
+            earlier.update(base.blocked)
+            earlier.update(base.imports)
+
+        # C3 preserves each base order. Only an inserted first provider changes its suffix.
+        # C3 保持各基类的相对顺序，仅当首个提供成员的类是插入项时才改变后续查找。
+        following = {}
+        for length, base in enumerate(reversed(order[:-1]), 2):
+            normal = self.orders[base]
+            if len(normal) != length:
+                self.budget.checkpoint(len(normal) + len(following))
+                lineage = set(normal)
+                changed = {name for name, owner in following.items() if owner not in lineage}
+                self.super_overrides[base].update(changed)
+                self.overrides[base].update(changed.difference(base.children))
+            for names in (base.children, base.blocked, base.imports):
+                following.update(dict.fromkeys(names, base))
 
     ## Index explicit writes through stable class names, including import aliases.
     ## 索引通过稳定类名及导入别名发生的显式改写。

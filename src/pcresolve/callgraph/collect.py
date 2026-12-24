@@ -41,6 +41,7 @@ class Scope:
     writes: set = field(default_factory=set)
     receiver: str = ''
     descriptor: str = 'none'
+    implicit_new: bool = False
     bases: tuple = ()
     class_keywords: bool = False
     instances: dict = field(default_factory=dict)
@@ -164,7 +165,10 @@ def _parameters(node, scope):
                 'classmethod': 'class',
                 'property': 'property',
             }.get(decorators[0].id, 'unknown')
-    if positional and scope.descriptor in ('class', 'instance'):
+    # An undecorated allocator has a class argument for super(), even on explicit calls.
+    # 无装饰器的分配方法有可供 super() 使用的类形参，显式调用仍不隐式绑定。
+    scope.implicit_new = node.name == '__new__' and not decorators
+    if positional and (scope.implicit_new or scope.descriptor in ('class', 'instance')):
         scope.receiver = positional[0].arg
 
 
