@@ -157,3 +157,68 @@ class C(lib.A):
     partial = CallGraphAnalyzer(tmp_path, source_files=['api.py']).build()
     assert _edges(partial) == [[]]
     assert partial.callsites[0].reason == 'dynamic_receiver'
+
+
+@pytest.mark.parametrize('order', [True, False])
+def test_constructor_stages_do_not_compete(tmp_path, order):
+    methods = ['    def __init__(self, x): pass', '    def __new__(cls, x): pass']
+    source = 'class C:\n' + '\n'.join(methods if order else reversed(methods))
+    graph = _build(tmp_path, source + """
+def f(x): C(x), C.__new__(C, x), C.__init__(obj, x)
+""")
+    assert _edges(graph) == [
+        [('api.C.__new__', 'class'), ('api.C.__init__', 'instance')],
+        [('api.C.__new__', 'none')], [('api.C.__init__', 'none')]]
+    assert [s.status for s in graph.callsites] == ['resolved'] * 3
+    assert len(list(graph.iter_edges())) == 4
+
+
+def test_independently_inherited_construction_stages(tmp_path):
+    graph = _build(tmp_path, """class A:
+    def __new__(cls): pass
+class B:
+    def __init__(self): pass
+class Child(A, B): pass
+class D(Child):
+    def __init__(self): super().__init__()
+class Empty: pass
+def use(): A(), B(), Child(), D(), Empty()
+""")
+    create = ('api.A.__new__', 'class')
+    init = ('api.B.__init__', 'instance')
+    assert _edges(graph) == [
+        [], [init], [create], [init], [create, init],
+        [create, ('api.D.__init__', 'instance')], []]
+    assert [s.status for s in graph.callsites] == ['unresolved'] + ['resolved'] * 5 + [
+        'unresolved']
+
+
+def test_partial_construction_and_competing_definitions(tmp_path):
+    graph = _build(tmp_path, """class Partial(Missing):
+    def __init__(self): pass
+class Multiple:
+    if flag:
+        def __init__(self): pass
+    else:
+        def __init__(self): pass
+class Meta(metaclass=Custom):
+    def __init__(self): pass
+def f(): Partial(), Multiple(), Meta()
+""")
+    assert [s.status for s in graph.callsites] == ['candidate'] * 3
+    assert [len(s.targets) for s in graph.callsites] == [1, 2, 1]
+    assert len({t.callee for _, t in graph.iter_edges()}) == 4
+
+
+def test_aliased_constructors_and_replaced_stages(tmp_path):
+    (tmp_path / 'lib.py').write_text("""class C:
+    def __init__(self): pass
+    def __new__(cls): pass
+C.__new__ = other
+""", encoding='utf-8')
+    graph = _build(tmp_path, """from lib import C as Alias
+import lib
+def f(): Alias(), lib.C(), Alias.__new__(Alias)
+""")
+    assert _edges(graph) == [[('lib.C.__init__', 'instance')]] * 2 + [[]]
+    assert [s.status for s in graph.callsites] == ['candidate', 'candidate', 'unresolved']

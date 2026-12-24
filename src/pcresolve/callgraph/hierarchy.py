@@ -56,6 +56,7 @@ class Hierarchy:
         self.bodies = data.bodies
         self.orders = {OBJECT: (OBJECT,)}
         self.overrides = defaultdict(set)
+        self.custom_protocol = set()
         self.budget = budget
         parents = {}
         children = defaultdict(list)
@@ -64,6 +65,8 @@ class Hierarchy:
             if body.kind != 'class':
                 continue
             budget.checkpoint()
+            if body.class_keywords:
+                self.custom_protocol.add(body)
             bases = tuple(resolve_base(body, expr) for expr in body.bases) or (OBJECT,)
             parents[body] = bases
             pending[body] = sum(p is not OBJECT for p in bases)
@@ -85,6 +88,8 @@ class Hierarchy:
                         self.overrides[base].update(body.blocked)
                         self.overrides[base].update(body.imports)
             for child in children[body]:
+                if body in self.custom_protocol:
+                    self.custom_protocol.add(child)
                 pending[child] -= 1
                 if not pending[child]:
                     ready.append(child)

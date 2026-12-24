@@ -49,6 +49,7 @@ class Lookup:
     targets: tuple = ()
     reason: Optional[str] = None
     uncertain: bool = False
+    creation: tuple = ()
 
 
 ## Find the closest lexical binding, skipping class dictionaries.
@@ -90,6 +91,7 @@ class Resolver:
                 body.receiver = ''
         self.imports = {name: roots[0].imports for name, roots in data.modules.items()
                         if len(roots) == 1}
+        self.import_cache = {}
         self.hierarchy = Hierarchy(data, self._base, budget)
 
     ## Reject ambiguous re-exports and missing alternatives in duplicate modules.
@@ -116,14 +118,18 @@ class Resolver:
     #  @param kind Definition category.
     #  @return Module-level candidates or a boundary.
     def _imported(self, path, kind):
+        key = (path, kind)
+        if key in self.import_cache:
+            return self.import_cache[key]
         found = self.index.qualified_candidates(
             [path], self.imports, kind=kind, qualified_guard=self._stable)
-        if not found.matches:
-            return found
         # A dotted import must not accidentally expose a nested function.
         # 点分导入路径不能意外命中函数内部的定义。
-        matches = tuple(d for d in found.matches if self.data.bodies[d].parent.kind == 'module')
-        return Candidates(matches, '' if matches else 'missing')
+        if found.matches:
+            matches = tuple(d for d in found.matches if self.data.bodies[d].parent.kind == 'module')
+            found = Candidates(matches, '' if matches else 'missing')
+        self.import_cache[key] = found
+        return found
 
     ## Look up a stable class name without following values or arbitrary attributes.
     ## 仅追踪稳定类名，不跟随变量值或任意属性。
@@ -231,15 +237,42 @@ class Resolver:
             return self._functions(found.matches)
         if found.reason != 'missing':
             return Lookup(reason=found.reason)
+        classes = self._imported(path, 'class')
+        if classes.matches:
+            return self._construct(classes.matches)
         indexed = path.rpartition('.')[0] in self.data.modules
         return Lookup(reason='unknown' if indexed else 'outside_scope')
 
-    ## Reject calls that might construct a class rather than invoke a function.
-    ## 如果可能调用类构造器，则不将调用判定为普通函数调用。
+    ## Keep creation and initialization separate from competing implementations.
+    ## 将创建、初始化两个阶段与同阶段的备选实现分开。
+    #
+    #  @param classes Visible class definitions.
+    #  @return Supported constructor stages and any remaining uncertainty.
+    def _construct(self, classes):
+        creation, initialization = [], []
+        reason = 'multiple_targets' if len(classes) > 1 else None
+        for cls in classes:
+            body = self.data.bodies[cls]
+            if body in self.hierarchy.custom_protocol:
+                reason = reason or 'class_protocol'
+            for name, binding, stage in (('__new__', 'class', creation),
+                                         ('__init__', 'instance', initialization)):
+                methods, boundary = self.hierarchy.find(body, name)
+                if boundary and boundary != 'missing':
+                    reason = reason or boundary
+                stage.extend(CallTarget(m.owner, binding) for m in methods)
+        if not creation and not initialization:
+            return Lookup(reason=reason or 'unknown')
+        return Lookup(tuple(initialization), reason, bool(reason), tuple(creation))
+
+    ## Dispatch a lexical call only if all visible definitions agree on its kind.
+    ## 仅在可见定义种类一致时解析词法调用。
     #
     #  @param definitions Visible definitions.
     #  @return Targets and optional reason.
     def _functions(self, definitions):
+        if all(self.data.bodies[d].kind == 'class' for d in definitions):
+            return self._construct(definitions)
         if any(self.data.bodies[d].kind != 'function' for d in definitions):
             return Lookup(reason='unknown')
         return Lookup(tuple(CallTarget(d, 'none') for d in definitions))
@@ -290,11 +323,13 @@ class Resolver:
     #  @return Public site without syntax references.
     def resolve(self, call: Pending) -> CallSite:
         result = self._lookup(call)
-        targets = merge_targets(result.targets)
+        creation = merge_targets(result.creation) if result.creation else ()
+        ordinary = merge_targets(result.targets)
+        targets = creation + ordinary
         reason = result.reason
         if not targets:
             status = 'unresolved'
-        elif result.uncertain or len(targets) > 1:
+        elif result.uncertain or len(creation) > 1 or len(ordinary) > 1:
             status = 'candidate'
             reason = reason if result.uncertain and reason else 'multiple_targets'
         else:

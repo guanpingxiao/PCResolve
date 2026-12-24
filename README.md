@@ -185,6 +185,11 @@ static C3 inheritance and zero-argument `super()` in supported methods.
 Known subclass overrides make lexical dispatch a candidate. The graph retains
 the lexical target without enumerating subclasses. Incomplete hierarchies,
 arbitrary objects and factory results can leave gaps.
+An internal class call can resolve to both `__new__` (implicit class) and
+`__init__` (implicit instance), in that order at the same location. These are
+distinct stages. A custom allocator can return a different type, so the edges
+do not guarantee that both stages run. Explicit calls such as `C.__new__(C)`
+use the binding of the actual expression.
 Module and class bodies, decorators, defaults, annotations and lambda bodies
 are excluded. Missing edges cannot establish that a target is unreachable.
 
