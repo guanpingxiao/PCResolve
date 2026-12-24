@@ -174,8 +174,8 @@ class Resolver:
             return OBJECT
         return self._class_ref(body.parent, expr)
 
-    ## Resolve only a trustworthy, unmasked zero-argument super receiver.
-    ## 仅解析接收者可信且未被遮蔽的零参数 super。
+    ## Resolve an inline class construction or a trusted zero-argument super receiver.
+    ## 解析内联类构造或可信的零参数 super 接收者。
     #
     #  @param call Outer method call.
     #  @param expr Receiver call.
@@ -188,7 +188,29 @@ class Resolver:
                 and 'super' not in call.hidden and not _binding(scope, 'super')):
             return self._members([scope.parent.owner], name,
                                  scope.descriptor == 'instance', skip=True)
-        return Lookup(reason='dynamic_receiver')
+        return self._instance(scope, expr.func, name, call.hidden)
+
+    ## Keep the nominal member as a candidate when allocation may change the type.
+    ## 分配过程可能改变类型时，仅将名义类型上的方法保留为候选。
+    #
+    #  @param scope Function containing both construction and use.
+    #  @param expr Constructor reference.
+    #  @param name Requested method.
+    #  @param hidden Names masked at the inline construction.
+    #  @return Instance dispatch or a boundary.
+    def _instance(self, scope, expr, name, hidden=()):
+        body = self._class_ref(scope, expr, hidden)
+        if not body:
+            return Lookup(reason='dynamic_receiver')
+        result = self._members([body.owner], name, True)
+        if not result.targets:
+            return result
+        allocation, boundary = self.hierarchy.find(body, '__new__')
+        if allocation:
+            return Lookup(result.targets, 'custom_new', True)
+        if boundary != 'missing' or body in self.hierarchy.custom_protocol:
+            return Lookup(result.targets, 'class_protocol', True)
+        return result
 
     ## Resolve methods without expanding dispatch to subclasses.
     ## 查找方法，不扩展到子类分派目标。
@@ -303,6 +325,11 @@ class Resolver:
         if scope.receiver == name and len(attrs) == 1:
             return self._members([scope.parent.owner], attrs[0],
                                  scope.descriptor == 'instance', lexical=True)
+        if (scope is call.scope and len(attrs) == 1 and name in scope.instances
+                and name not in scope.imports and name not in scope.children):
+            position, constructor = scope.instances[name]
+            if position[0] == call.position[0] and position[1] < call.position[1]:
+                return self._instance(scope, constructor, attrs[0])
         if name in scope.blocked or scope.wildcard_blocks(name):
             return Lookup(reason='dynamic_receiver' if attrs else 'shadowed')
         if name in scope.imports:

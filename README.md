@@ -190,6 +190,10 @@ An internal class call can resolve to both `__new__` (implicit class) and
 distinct stages. A custom allocator can return a different type, so the edges
 do not guarantee that both stages run. Explicit calls such as `C.__new__(C)`
 use the binding of the actual expression.
+Instance lookup supports `Worker().run()` and a single direct assignment such
+as `worker: Worker = Worker()` before `worker.run()` in the same statement list.
+Custom `__new__` makes subsequent inferred method dispatch a candidate.
+Variable aliases, branch joins and interprocedural return inference are excluded.
 Module and class bodies, decorators, defaults, annotations and lambda bodies
 are excluded. Missing edges cannot establish that a target is unreachable.
 

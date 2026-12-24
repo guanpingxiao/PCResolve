@@ -43,6 +43,7 @@ class Scope:
     descriptor: str = 'none'
     bases: tuple = ()
     class_keywords: bool = False
+    instances: dict = field(default_factory=dict)
 
     ## Only an unconditional later binding can supersede a wildcard import.
     ## 只有后续无条件绑定才能覆盖通配导入带来的不确定性。
@@ -83,6 +84,51 @@ class Pending:
     span: SourceSpan
     func: ast.expr
     hidden: frozenset
+    position: tuple
+
+
+## Track a statement's list identity and ordinal, including separate branch suites.
+## 记录语句列表身份及序号，各分支分别编号。
+#
+#  @param node Statement or compound-statement helper.
+#  @param position Enclosing statement position for expressions.
+#  @return Child nodes with their nearest statement positions.
+def _children(node, position):
+    if isinstance(node, ast.AnnAssign):
+        for child in (node.target, node.value):
+            if child:
+                yield child, position
+    elif isinstance(node, (ast.stmt, ast.ExceptHandler)) or type(node).__name__ == 'match_case':
+        for _, value in ast.iter_fields(node):
+            if isinstance(value, list):
+                for index, child in enumerate(value):
+                    if isinstance(child, ast.AST):
+                        yield child, (id(value), index) if isinstance(child, ast.stmt) else position
+            elif isinstance(value, ast.AST):
+                yield value, position
+    else:
+        for child in ast.iter_child_nodes(node):
+            yield child, position
+
+
+## Retain only a single local name assigned directly from a call.
+## 仅记录直接接收调用结果的单个局部名称。
+#
+#  @param scope Current function.
+#  @param node Assignment statement.
+#  @param position Statement list and ordinal.
+#  @return None
+def _assignment(scope, node, position):
+    if not isinstance(node.value, ast.Call):
+        return
+    if isinstance(node, ast.Assign):
+        if len(node.targets) != 1:
+            return
+        target = node.targets[0]
+    else:
+        target = node.target
+    if isinstance(target, ast.Name) and target.id not in scope.blocked:
+        scope.instances[target.id] = (position, node.value.func)
 
 
 ## Identify standard descriptors and the first positional receiver.
@@ -198,6 +244,10 @@ class Collection:
               and isinstance(node.value, ast.Name)):
             scope.writes.add((node.value.id, node.attr))
         if name:
+            # A second write anywhere invalidates the proof, including a later deletion.
+            # 任意第二次写入（包括后续删除）均使单次赋值证据失效。
+            if name in scope.blocked:
+                scope.instances.pop(name, None)
             scope.blocked.add(name)
             if scope.receiver == name:
                 scope.receiver = ''
@@ -218,14 +268,15 @@ class Collection:
                 root.direct[stmt.name] = stmt.lineno
             for fact in import_facts(stmt):
                 root.direct[fact.python_binding] = stmt.lineno
-        stack = [(tree, root, frozenset())]
+        stack = [(tree, root, frozenset(), (0, 0))]
         while stack:
-            node, scope, hidden = stack.pop()
+            node, scope, hidden, position = stack.pop()
             budget.checkpoint()
             if isinstance(node, (ast.Lambda, ast.arguments)):
                 continue
             if isinstance(node, _COMPREHENSIONS):
-                stack.extend((expr, scope, mask) for expr, mask in _comprehension(node, hidden))
+                stack.extend((expr, scope, mask, position)
+                             for expr, mask in _comprehension(node, hidden))
                 continue
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 scope.add_import(node, entry.is_package)
@@ -239,14 +290,18 @@ class Collection:
                                                        span.lineno))
                 if not isinstance(node, ast.Call):
                     body = self._define(scope, node, span)
-                    stack.extend((stmt, body, hidden) for stmt in reversed(node.body))
+                    stack.extend((node.body[i], body, hidden, (id(node.body), i))
+                                 for i in reversed(range(len(node.body))))
                     continue
                 if scope.kind == 'function':
-                    self.calls.append(Pending(scope, span, node.func, hidden))
+                    self.calls.append(Pending(scope, span, node.func, hidden, position))
 
+            if scope.kind == 'function' and isinstance(node, (ast.Assign, ast.AnnAssign)):
+                _assignment(scope, node, position)
             self._write(scope, node)
-            if isinstance(node, ast.AnnAssign):
-                children = [child for child in (node.target, node.value) if child]
+            if isinstance(node, ast.expr):
+                stack.extend((child, scope, hidden, position)
+                             for child in ast.iter_child_nodes(node))
             else:
-                children = ast.iter_child_nodes(node)
-            stack.extend((child, scope, hidden) for child in children)
+                stack.extend((child, scope, hidden, pos)
+                             for child, pos in _children(node, position))

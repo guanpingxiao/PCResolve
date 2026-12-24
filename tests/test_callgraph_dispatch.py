@@ -222,3 +222,93 @@ def f(): Alias(), lib.C(), Alias.__new__(Alias)
 """)
     assert _edges(graph) == [[('lib.C.__init__', 'instance')]] * 2 + [[]]
     assert [s.status for s in graph.callsites] == ['candidate', 'candidate', 'unresolved']
+
+
+def test_local_and_inline_construction_with_independent_calls(tmp_path):
+    (tmp_path / 'lib.py').write_text("""class A:
+    def run(self): pass
+class Worker(A):
+    def build(self): pass
+""", encoding='utf-8')
+    graph = _build(tmp_path, """import lib as mod
+from lib import Worker as W
+async def f(flag):
+    worker: Wrong = W()
+    worker.run(); worker.run()
+    if flag:
+        w = mod.Worker(); w.run()
+    mod.Worker().run()
+    W().build().run()
+""")
+    run = [('lib.A.run', 'instance')]
+    assert _edges(graph) == [
+        [], run, run, [], run, [], run, [], [('lib.Worker.build', 'instance')], []]
+    assert [s.status for s in graph.callsites] == [
+        'resolved' if s.targets else 'unresolved' for s in graph.callsites]
+
+
+def test_custom_allocator_limits_method_inference(tmp_path):
+    graph = _build(tmp_path, """class A:
+    def __new__(cls): return other
+    def m(self): pass
+class B(A): pass
+def f():
+    a = A(); a.m()
+    B().m()
+    B().missing()
+""")
+    new = [('api.A.__new__', 'class')]
+    method = [('api.A.m', 'instance')]
+    assert _edges(graph) == [new, method, new, method, new, []]
+    assert [s.status for s in graph.callsites] == [
+        'resolved', 'candidate', 'resolved', 'candidate', 'resolved', 'unresolved']
+    assert [s.reason for s in graph.callsites if s.status == 'candidate'] == ['custom_new'] * 2
+
+
+@pytest.mark.parametrize('statements', [
+    'w = C(); alias = w; alias.m()',
+    'a = w = C(); w.m()',
+    'w, = (C(),); w.m()',
+    'w = C() if flag else D(); w.m()',
+    'w = C(); w = C(); w.m()',
+    'w = C(); w.m(); del w',
+    'w = C(); w.m = other; w.m()',
+    'w = C(); [w.m() for w in items]',
+    'w = C()\n    if flag: w.m()',
+    'if flag: w = C()\n    w.m()',
+    'if flag: w = C()\n    else: w.m()',
+    'w.m(); w = C()',
+    'w: C; w.m()',
+    'global w; w = C(); w.m()',
+    'flag = C(); flag.m()',
+    'w = C()\n    def inner(): w.m()',
+    'w = make(); w.m()',
+    'w = C(); obj.w.m(); [w][0].m()',
+    'C = callback; C().m()',
+])
+def test_local_inference_boundaries(tmp_path, statements):
+    graph = _build(tmp_path, f"""class C:
+    def __init__(self): pass
+    def m(self): pass
+def make(): pass
+def f(flag):
+    {statements}
+""")
+    assert not any(t.callee.qualname == 'C.m' for _, t in graph.iter_edges())
+    if 'C()' in statements and 'C = callback' not in statements:
+        assert any(t.callee.qualname == 'C.__init__' for _, t in graph.iter_edges())
+
+
+def test_incomplete_ancestry_and_duplicate_classes(tmp_path):
+    graph = _build(tmp_path, """class A(Missing):
+    def f(self): pass
+class B:
+    def f(self): pass
+class B:
+    def f(self): pass
+def use():
+    a = A(); a.f()
+    B().f()
+""")
+    assert _edges(graph) == [[], [('api.A.f', 'instance')], [], []]
+    assert graph.callsites[1].status == 'candidate'
