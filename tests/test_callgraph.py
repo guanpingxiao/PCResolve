@@ -236,6 +236,76 @@ def test_linear_collection_without_entry_analysis(tmp_path, monkeypatch):
     assert len(graph.callsites) == len(list(graph.iter_edges())) == 399
 
 
+def test_collect_each_tree_before_reading_the_next(tmp_path, monkeypatch):
+    from pcresolve.callgraph.collect import Collection
+
+    events = []
+    read, parse, collect = SourceStore.read_document, ast.parse, Collection.collect
+
+    def track_read(self, path, *args):
+        events.append(('read', Path(path).name))
+        return read(self, path, *args)
+
+    def track_parse(*args, **kwargs):
+        events.append(('parse', events[-1][1]))
+        return parse(*args, **kwargs)
+
+    def track_collect(self, tree, entry, path, budget):
+        events.append(('collect', path))
+        return collect(self, tree, entry, path, budget)
+
+    monkeypatch.setattr(SourceStore, 'read_document', track_read)
+    monkeypatch.setattr(ast, 'parse', track_parse)
+    monkeypatch.setattr(Collection, 'collect', track_collect)
+    for name in ('first', 'second'):
+        _write(tmp_path, f"""from workers import {name.title()} as Worker
+def run(flag):
+    if flag:
+        w = Worker()
+        w.run()
+    else:
+        w.run()
+""", name + '.py')
+    _write(tmp_path, """class First:
+    def run(self): pass
+class Second:
+    def run(self): pass
+""", 'workers.py')
+    graph = CallGraphAnalyzer(tmp_path).build()
+    assert events == [(step, path) for path in ('first.py', 'second.py', 'workers.py')
+                      for step in ('read', 'parse', 'collect')]
+    assert _targets(graph) == [
+        [], [('workers.First.run', 'instance')], [],
+        [], [('workers.Second.run', 'instance')], []]
+
+
+def test_late_cross_module_bases_and_overrides(tmp_path):
+    _write(tmp_path, """from middle import B as Base
+class C(Base):
+    def __init__(self): super().__init__()
+    def m(self): pass
+def api(): C()
+""", 'child.py')
+    _write(tmp_path, """from parent import A
+class B(A):
+    def __new__(cls): return super().__new__(cls)
+    def run(self): self.m()
+""", 'middle.py')
+    _write(tmp_path, """class A:
+    def __new__(cls): pass
+    def __init__(self): pass
+    def m(self): pass
+""", 'parent.py')
+    graph = CallGraphAnalyzer(tmp_path).build()
+    assert _targets(graph) == [
+        [], [('parent.A.__init__', 'instance')],
+        [('middle.B.__new__', 'class'), ('child.C.__init__', 'instance')],
+        [], [('parent.A.__new__', 'none')], [('parent.A.m', 'instance')]]
+    assert [s.status for s in graph.callsites] == [
+        'unresolved', 'resolved', 'resolved', 'unresolved', 'resolved', 'candidate']
+    assert graph.callsites[-1].reason == 'known_override'
+
+
 def test_unstable_descriptors_and_mixed_exports(tmp_path):
     _write(tmp_path, """if flag:
     def mixed(): pass

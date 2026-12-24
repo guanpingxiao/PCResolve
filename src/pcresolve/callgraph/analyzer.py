@@ -103,12 +103,15 @@ class CallGraphAnalyzer:
     def _collect(self, data, budget):
         paths = self._paths(data.diagnostics, budget)
         modules = ModuleIndex.build(paths, tuple(map(str, self.roots)), FLOW_MODULES)
-        snapshot = SourceStore().snapshot(paths, _SOURCE, budget)
+        store = SourceStore()
         hashes, seen = {}, {}
         for entry in modules.entries:
             budget.checkpoint()
             path = paths[entry.file_path]
             seen.setdefault(entry.module_name, []).append(path)
+            # Each snapshot replaces the store's cache. Keep only the syntax needed by resolution.
+            # 每次快照替换缓存，收集后只需保留解析所需的语法节点。
+            snapshot = store.snapshot((entry.file_path,), _SOURCE, budget)
             doc = snapshot.documents[entry.file_path]
             if doc.error:
                 # Keep failed duplicate modules visible to qualified lookup.
