@@ -59,8 +59,11 @@ class Lookup:
 #  @param name Root name.
 #  @return Binding scope if present.
 def _binding(scope: Scope, name: str):
+    # A nested class statement evaluates bases in its enclosing class dictionary.
+    # 嵌套类的基类表达式可使用外层类字典，方法体则跳过该字典。
+    initial = scope
     while scope:
-        if scope.kind != 'class' and (
+        if (scope is initial or scope.kind != 'class') and (
                 name in scope.bound or name in scope.blocked or name in scope.children
                 or name in scope.imports or scope.wildcard_blocks(name)):
             return scope
@@ -92,7 +95,7 @@ class Resolver:
         self.imports = {name: roots[0].imports for name, roots in data.modules.items()
                         if len(roots) == 1}
         self.import_cache = {}
-        self.hierarchy = Hierarchy(data, self._base, budget)
+        self.hierarchy = Hierarchy(data, self._base, self._named_class, budget)
 
     ## Reject ambiguous re-exports and missing alternatives in duplicate modules.
     ## 阻断冲突的再导出，以及重名模块中仅部分存在的目标。
@@ -145,7 +148,16 @@ class Resolver:
             expr = expr.value
         if not isinstance(expr, ast.Name) or expr.id in hidden:
             return None
-        name = expr.id
+        return self._named_class(context, expr.id, attrs)
+
+    ## Resolve one possible class through a stable root binding.
+    ## 沿稳定的根名称绑定查找类。
+    #
+    #  @param context Lexical environment.
+    #  @param name Root name.
+    #  @param attrs Attribute components, from leaf to root.
+    #  @return Unique class body, or None.
+    def _named_class(self, context, name, attrs=()):
         scope = _binding(context, name)
         if not scope or name in scope.blocked or scope.wildcard_blocks(name):
             return None
@@ -186,7 +198,7 @@ class Resolver:
         if (isinstance(expr.func, ast.Name) and expr.func.id == 'super'
                 and not expr.args and not expr.keywords and scope.receiver
                 and 'super' not in call.hidden and not _binding(scope, 'super')):
-            return self._members([scope.parent.owner], name,
+            return self._members(scope, [scope.parent.owner], name,
                                  scope.descriptor == 'instance', skip=True)
         return self._instance(scope, expr.func, name, call.hidden)
 
@@ -202,10 +214,10 @@ class Resolver:
         body = self._class_ref(scope, expr, hidden)
         if not body:
             return Lookup(reason='dynamic_receiver')
-        result = self._members([body.owner], name, True)
+        result = self._members(scope, [body.owner], name, True)
         if not result.targets:
             return result
-        allocation, boundary = self.hierarchy.find(body, '__new__')
+        allocation, boundary = self.hierarchy.find(scope, body, '__new__')
         if allocation:
             return Lookup(result.targets, 'custom_new', True)
         if boundary != 'missing' or body in self.hierarchy.custom_protocol:
@@ -215,18 +227,19 @@ class Resolver:
     ## Resolve methods without expanding dispatch to subclasses.
     ## 查找方法，不扩展到子类分派目标。
     #
+    #  @param context Caller scope.
     #  @param classes Class definitions.
     #  @param name Member name.
     #  @param instance Whether access goes through an instance.
     #  @param lexical Mark observed overrides on lexical receivers.
     #  @param skip Start after the lexical class.
     #  @return Targets and optional boundary.
-    def _members(self, classes, name, instance, lexical=False, skip=False):
+    def _members(self, context, classes, name, instance, lexical=False, skip=False):
         targets = []
         reason = 'lexical_receiver' if lexical else None
         for cls in classes:
             body = self.data.bodies[cls]
-            methods, boundary = self.hierarchy.find(body, name, skip)
+            methods, boundary = self.hierarchy.find(context, body, name, skip)
             if not methods:
                 return Lookup(reason='shadowed' if boundary == 'shadowed' else 'dynamic_receiver')
             if lexical and name in self.hierarchy.overrides.get(body, ()):
@@ -243,34 +256,36 @@ class Resolver:
     ## Distinguish imported functions from methods of imported classes.
     ## 区分导入的函数和导入类的方法。
     #
+    #  @param context Caller scope.
     #  @param prefix Import target.
     #  @param attrs Remaining attributes.
     #  @return Targets and optional reason.
-    def _external(self, prefix, attrs):
+    def _external(self, context, prefix, attrs):
         path = '.'.join([prefix] + attrs)
         if attrs and path.rpartition('.')[0] not in self.data.modules:
             classes = self._imported(path.rpartition('.')[0], 'class')
             if classes.matches:
-                return self._members(classes.matches, attrs[-1], False)
+                return self._members(context, classes.matches, attrs[-1], False)
             if classes.reason != 'missing':
                 return Lookup(reason=classes.reason)
         found = self._imported(path, 'function')
         if found.matches:
-            return self._functions(found.matches)
+            return self._functions(context, found.matches)
         if found.reason != 'missing':
             return Lookup(reason=found.reason)
         classes = self._imported(path, 'class')
         if classes.matches:
-            return self._construct(classes.matches)
+            return self._construct(context, classes.matches)
         indexed = path.rpartition('.')[0] in self.data.modules
         return Lookup(reason='unknown' if indexed else 'outside_scope')
 
     ## Keep creation and initialization separate from competing implementations.
     ## 将创建、初始化两个阶段与同阶段的备选实现分开。
     #
+    #  @param context Caller scope.
     #  @param classes Visible class definitions.
     #  @return Supported constructor stages and any remaining uncertainty.
-    def _construct(self, classes):
+    def _construct(self, context, classes):
         creation, initialization = [], []
         reason = 'multiple_targets' if len(classes) > 1 else None
         for cls in classes:
@@ -279,7 +294,7 @@ class Resolver:
                 reason = reason or 'class_protocol'
             for name, binding, stage in (('__new__', 'class', creation),
                                          ('__init__', 'instance', initialization)):
-                methods, boundary = self.hierarchy.find(body, name)
+                methods, boundary = self.hierarchy.find(context, body, name)
                 if boundary and boundary != 'missing':
                     reason = reason or boundary
                 stage.extend(CallTarget(m.owner, binding) for m in methods)
@@ -290,11 +305,12 @@ class Resolver:
     ## Dispatch a lexical call only if all visible definitions agree on its kind.
     ## 仅在可见定义种类一致时解析词法调用。
     #
+    #  @param context Caller scope.
     #  @param definitions Visible definitions.
     #  @return Targets and optional reason.
-    def _functions(self, definitions):
+    def _functions(self, context, definitions):
         if all(self.data.bodies[d].kind == 'class' for d in definitions):
-            return self._construct(definitions)
+            return self._construct(context, definitions)
         if any(self.data.bodies[d].kind != 'function' for d in definitions):
             return Lookup(reason='unknown')
         return Lookup(tuple(CallTarget(d, 'none') for d in definitions))
@@ -323,7 +339,7 @@ class Resolver:
         if attrs and ((name, attrs[0]) in call.scope.writes or (name, attrs[0]) in scope.writes):
             return Lookup(reason='shadowed')
         if scope.receiver == name and len(attrs) == 1:
-            return self._members([scope.parent.owner], attrs[0],
+            return self._members(call.scope, [scope.parent.owner], attrs[0],
                                  scope.descriptor == 'instance', lexical=True)
         if (scope is call.scope and len(attrs) == 1 and name in scope.instances
                 and name not in scope.imports and name not in scope.children):
@@ -333,14 +349,14 @@ class Resolver:
         if name in scope.blocked or scope.wildcard_blocks(name):
             return Lookup(reason='dynamic_receiver' if attrs else 'shadowed')
         if name in scope.imports:
-            return self._external(scope.imports[name], attrs)
+            return self._external(call.scope, scope.imports[name], attrs)
         definitions = scope.children.get(name, ())
         if not definitions:
             return Lookup(reason='shadowed')
         if not attrs:
-            return self._functions(definitions)
+            return self._functions(call.scope, definitions)
         if len(attrs) == 1 and all(self.data.bodies[d].kind == 'class' for d in definitions):
-            return self._members(definitions, attrs[0], False)
+            return self._members(call.scope, definitions, attrs[0], False)
         return Lookup(reason='dynamic_receiver')
 
     ## Emit exactly one site, even when no candidate is supported.

@@ -312,3 +312,85 @@ def use():
 """)
     assert _edges(graph) == [[], [('api.A.f', 'instance')], [], []]
     assert graph.callsites[1].status == 'candidate'
+
+
+def test_import_alias_replacements_are_scoped(tmp_path):
+    (tmp_path / 'lib.py').write_text("""class A:
+    def m(self): pass
+    def __init__(self): pass
+""", encoding='utf-8')
+    (tmp_path / 'other.py').write_text('from lib import A\ndef f(): A().m()', encoding='utf-8')
+    graph = _build(tmp_path, """from lib import A as C
+C.m = replace
+C.__init__ = other
+class Child(C):
+    def run(self): self.m()
+def use():
+    obj = C()
+    obj.m()
+    C().m()
+    Child()
+""")
+    assert _edges(graph) == [[]] * 6 + [
+        [('lib.A.__init__', 'instance')], [('lib.A.m', 'instance')]]
+    assert all(s.reason == 'shadowed' for s in graph.callsites[:6])
+
+
+def test_nested_base_uses_class_statement_environment(tmp_path):
+    graph = _build(tmp_path, """class Base:
+    def m(self): pass
+class Outer:
+    class Base:
+        def m(self): pass
+    class Inner(Base):
+        def use(self): self.m()
+""")
+    assert _edges(graph) == [[('api.Outer.Base.m', 'instance')]]
+
+
+def test_local_class_patch_cannot_restore_member_via_inline_instance(tmp_path):
+    graph = _build(tmp_path, """class A:
+    def m(self): pass
+def f():
+    A.m = replacement
+    A().m()
+def g():
+    A().m()
+""")
+    assert _edges(graph) == [[], [], [], [('api.A.m', 'instance')]]
+
+
+def test_hierarchy_cache_is_build_local_and_preserves_shared_ancestry(tmp_path):
+    source = """class Base:
+    def __init__(self): pass
+    def f(self): pass
+class Left(Base): pass
+class Right(Base): pass
+class Both(Left, Right):
+    def g(self): self.f(), self.f()
+if flag:
+    class Either(Left): pass
+else:
+    class Either(Right): pass
+def use(): Either(), Either.f(obj)
+"""
+    first = _build(tmp_path, source)
+    builder = CallGraphAnalyzer(tmp_path)
+    assert builder.build() == first
+    assert [s.status for s in first.callsites] == ['resolved'] * 2 + ['candidate'] * 2
+    assert _edges(first) == [[('api.Base.f', 'instance')]] * 2 + [
+        [('api.Base.__init__', 'instance')], [('api.Base.f', 'none')]]
+    path = tmp_path / 'api.py'
+    path.write_text(source.replace('Right(Base)', 'Right(Missing)'), encoding='utf-8')
+    assert not builder.build().callsites[0].targets
+
+
+def test_inheritance_budget_and_iterative_termination(tmp_path):
+    from pcresolve import AnalysisLimitExceeded, AnalysisLimits
+
+    source = 'class A0:\n    def run(self): pass\n'
+    source += ''.join(f'class A{i}(A{i - 1}): pass\n' for i in range(1, 120))
+    graph = _build(tmp_path, source + 'def f(x): A119.run(x)')
+    assert _edges(graph) == [[('api.A0.run', 'none')]]
+    with pytest.raises(AnalysisLimitExceeded):
+        CallGraphAnalyzer(tmp_path, limits=AnalysisLimits(max_work=2000)).build()
