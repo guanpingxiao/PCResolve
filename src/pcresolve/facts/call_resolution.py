@@ -36,6 +36,22 @@ class DefinitionRecord:
         return self.module + '.' + self.qualname
 
 
+## Candidate count distinguishes unique and ambiguous hits from lookup boundaries.
+## 候选数量区分唯一命中、歧义命中和查找边界。
+@dataclass(frozen=True)
+class Candidates:
+    matches: tuple
+    reason: str = ''
+
+    ## Preserve the original single-result policy for existing adapters.
+    ## 为现有适配器保留原有的唯一解策略。
+    #
+    #  @return Sole payload, or None.
+    @property
+    def unique(self):
+        return self.matches[0] if len(self.matches) == 1 else None
+
+
 ## Immutable lookup structure for one adapter's collected definition generation.
 ## 某次适配器定义收集结果的不可变查找结构。
 #  Candidate ordering follows collection order. Payloads remain owned by the
@@ -141,13 +157,30 @@ class DefinitionIndex:
     #  @return Unique opaque payload or None for absent/ambiguous candidates.
     def resolve_name(self, module, scope, name, imports, max_alias_hops=20,
                      kind='function'):
+        return self.name_candidates(module, scope, name, imports, max_alias_hops, kind).unique
+
+    ## Resolve a function name using nearest function scopes and import aliases.
+    ## 结合最近函数作用域和导入别名解析函数名称。
+    #  This is the flow adapter's existing name policy. Receiver dispatch and
+    #  dynamic binding checks remain the caller's responsibility; ownership
+    #  uses candidate lookup with its own source/receiver policy instead.
+    #
+    #  @param module Calling module.
+    #  @param scope Calling function's lexical qualified name.
+    #  @param name Syntactic callable name.
+    #  @param imports Module-to-alias lookup supplied by the adapter.
+    #  @param max_alias_hops Maximum qualified candidate rounds.
+    #  @param kind Definition category to resolve.
+    #  @return Nearest candidates or a lookup boundary.
+    def name_candidates(self, module, scope, name, imports, max_alias_hops=20,
+                        kind='function'):
         current = scope
         function_scopes = self.scopes(module, kind=kind)
         while current:
             if current in function_scopes:
                 matches = self.find(module, current + '.' + name, kind=kind)
                 if matches:
-                    return matches[0] if len(matches) == 1 else None
+                    return Candidates(matches)
             current = current.rpartition('.')[0]
 
         # An established import binding replaces local qualified candidates.
@@ -160,7 +193,7 @@ class DefinitionIndex:
         imported = imports.get(module, {}).get(alias)
         if imported:
             names = [imported + (dot + rest if dot else '')]
-        return self.resolve_qualified(names, imports, max_alias_hops, kind)
+        return self.qualified_candidates(names, imports, max_alias_hops, kind)
 
     ## Continue import-backed lookup from qualified names without lexical fallback.
     ## 从限定名称继续基于导入查找，不回退到词法查找。
@@ -173,21 +206,34 @@ class DefinitionIndex:
     #  @return Unique opaque payload or None for absent/ambiguous/blocked names.
     def resolve_qualified(self, names, imports, max_alias_hops=20,
                           kind='function', qualified_guard=None):
+        return self.qualified_candidates(
+            names, imports, max_alias_hops, kind, qualified_guard).unique
+
+    ## Continue import-backed lookup from qualified names without lexical fallback.
+    ## 从限定名称继续基于导入查找，不回退到词法查找。
+    #
+    #  @param names Fully qualified names from established import bindings.
+    #  @param imports Module-to-alias lookup supplied by the adapter.
+    #  @param max_alias_hops Maximum qualified candidate rounds.
+    #  @param kind Definition category to resolve.
+    #  @param qualified_guard Optional adapter predicate for binding stability.
+    #  @return Ordered candidates or a lookup boundary.
+    def qualified_candidates(self, names, imports, max_alias_hops=20,
+                             kind='function', qualified_guard=None):
         names = list(names)
         seen = set()
         for _ in range(max_alias_hops):
             state = tuple(names)
             # Cycles, unstable bindings, ambiguity and the hop budget stay unresolved.
             # 遇到循环、不稳定绑定、歧义或跳数上限时保持未解析。
-            if state in seen or (qualified_guard is not None and any(
-                    not qualified_guard(name) for name in names)):
-                return None
+            if state in seen:
+                return Candidates((), 'alias_cycle')
+            if qualified_guard is not None and any(not qualified_guard(n) for n in names):
+                return Candidates((), 'blocked')
             seen.add(state)
             matches = self.find_qualified(names, kind=kind)
-            if len(matches) == 1:
-                return matches[0]
             if matches:
-                return None
+                return Candidates(matches)
             expanded = []
             for candidate in names:
                 mod, _, symbol = candidate.rpartition('.')
@@ -195,9 +241,9 @@ class DefinitionIndex:
                 if value:
                     expanded.append(value)
             if not expanded:
-                break
+                return Candidates((), 'missing')
             names = expanded
-        return None
+        return Candidates((), 'alias_limit')
 
 
 ## One internal call occurrence and its enclosing forwarding/expansion context.

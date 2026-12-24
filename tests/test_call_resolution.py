@@ -205,3 +205,28 @@ def test_flow_refreshes_definition_index_after_source_edit(tmp_path):
     current = flow.analyze(result.entry)
     assert old_index.find('main', 'helper') and not flow._definition_index.find('main', 'helper')
     assert current.calls[0].target.qualname == 'other'
+
+
+def test_nearest_candidates_stop_before_outer_and_imported_definitions():
+    index = DefinitionIndex((
+        DefinitionRecord('m', 'f', 'outer'),
+        DefinitionRecord('m', 'f.g', 'inner'),
+        DefinitionRecord('m', 'f.g.h', 'first'),
+        DefinitionRecord('m', 'f.g.h', 'second'),
+        DefinitionRecord('m', 'f.h', 'fallback'),
+    ))
+    result = index.name_candidates('m', 'f.g', 'h', {'m': {'h': 'lib.h'}})
+    assert result.matches == ('first', 'second')
+    assert index.resolve_name('m', 'f.g', 'h', {}) is None
+
+
+def test_candidate_boundaries_and_legacy_unique_lookup():
+    index = _index()
+    imports = {'m': {'f': 'lib.helper', 'loop': 'm.loop'}}
+    query = index.qualified_candidates
+    assert query(['m.f'], imports).matches == ('imported',)
+    assert query(['m.loop'], imports).reason == 'alias_cycle'
+    assert query(['m.f'], imports, max_alias_hops=1).reason == 'alias_limit'
+    assert query(['m.f'], imports, qualified_guard=lambda n: False).reason == 'blocked'
+    assert query(['missing'], imports).reason == 'missing'
+    assert index.resolve_qualified(['m.loop'], imports) is None
