@@ -8,7 +8,8 @@
 
 
 import ast
-from typing import Iterable
+from dataclasses import dataclass
+from typing import Iterable, Optional
 
 from pcresolve.facts.call_resolution import Candidates, DefinitionIndex
 
@@ -38,6 +39,15 @@ def merge_targets(targets: Iterable[CallTarget]) -> tuple[CallTarget, ...]:
         if bindings.setdefault(target.callee, target.binding) != target.binding:
             bindings[target.callee] = 'unknown'
     return tuple(CallTarget(d, bindings[d]) for d in sorted(bindings, key=source_key))
+
+
+## Internal evidence for one dispatch, independent of the target count.
+## 单次分派的内部证据，不以目标数量代替确定性。
+@dataclass(frozen=True)
+class Lookup:
+    targets: tuple = ()
+    reason: Optional[str] = None
+    uncertain: bool = False
 
 
 ## Find the closest lexical binding, skipping class dictionaries.
@@ -126,26 +136,26 @@ class Resolver:
             # The defining scope can replace a member before another module imports it.
             # 其他模块导入类之前，定义作用域可能已替换成员。
             if (cls.qualname.split('.')[-1], name) in body.parent.writes:
-                return (), 'shadowed'
+                return Lookup(reason='shadowed')
             if name in body.blocked or name in body.imports:
-                return (), 'shadowed'
+                return Lookup(reason='shadowed')
             if name not in body.children:
-                return (), 'dynamic_receiver'
+                return Lookup(reason='dynamic_receiver')
             for callee in body.children[name]:
                 method = self.data.bodies[callee]
                 if method.kind != 'function':
-                    return (), 'unknown'
+                    return Lookup(reason='unknown')
                 # A property call invokes the getter's result, not the getter itself.
                 # 属性调用的目标是取值结果，不能直接连到取值函数。
                 if method.descriptor == 'property':
-                    return (), 'dynamic_receiver'
+                    return Lookup(reason='dynamic_receiver')
                 # Explicit class access leaves an ordinary first argument unbound.
                 # 通过类显式访问普通方法时，首参由调用者提供。
                 binding = method.descriptor
                 if binding == 'instance' and not instance:
                     binding = 'none'
                 targets.append(CallTarget(callee, binding))
-        return targets, None
+        return Lookup(tuple(targets), uncertain=len(classes) > 1)
 
     ## Distinguish imported functions from methods of imported classes.
     ## 区分导入的函数和导入类的方法。
@@ -160,13 +170,14 @@ class Resolver:
             if classes.matches:
                 return self._members(classes.matches, attrs[-1], False)
             if classes.reason != 'missing':
-                return (), classes.reason
+                return Lookup(reason=classes.reason)
         found = self._imported(path, 'function')
         if found.matches:
             return self._functions(found.matches)
         if found.reason != 'missing':
-            return (), found.reason
-        return (), 'unknown' if path.rpartition('.')[0] in self.data.modules else 'outside_scope'
+            return Lookup(reason=found.reason)
+        indexed = path.rpartition('.')[0] in self.data.modules
+        return Lookup(reason='unknown' if indexed else 'outside_scope')
 
     ## Reject calls that might construct a class rather than invoke a function.
     ## 如果可能调用类构造器，则不将调用判定为普通函数调用。
@@ -175,8 +186,8 @@ class Resolver:
     #  @return Targets and optional reason.
     def _functions(self, definitions):
         if any(self.data.bodies[d].kind != 'function' for d in definitions):
-            return (), 'unknown'
-        return [CallTarget(d, 'none') for d in definitions], None
+            return Lookup(reason='unknown')
+        return Lookup(tuple(CallTarget(d, 'none') for d in definitions))
 
     ## Resolve a name and its attribute chain within the caller's lexical context.
     ## 在调用方的词法环境内解析名称及属性链。
@@ -190,31 +201,31 @@ class Resolver:
             expr = expr.value
         attrs.reverse()
         if not isinstance(expr, ast.Name):
-            return (), 'dynamic_receiver' if attrs else 'unknown'
+            return Lookup(reason='dynamic_receiver' if attrs else 'unknown')
         name = expr.id
         if name in call.hidden:
-            return (), 'shadowed'
+            return Lookup(reason='shadowed')
         scope = _binding(call.scope, name)
         if not scope:
-            return (), 'dynamic_receiver' if attrs else 'unknown'
+            return Lookup(reason='dynamic_receiver' if attrs else 'unknown')
         if attrs and ((name, attrs[0]) in call.scope.writes or (name, attrs[0]) in scope.writes):
-            return (), 'shadowed'
+            return Lookup(reason='shadowed')
         if scope.receiver == name and len(attrs) == 1:
-            targets, reason = self._members(
+            result = self._members(
                 [scope.parent.owner], attrs[0], scope.descriptor == 'instance')
-            return targets, reason or 'lexical_receiver'
+            return result if result.reason else Lookup(result.targets, 'lexical_receiver')
         if name in scope.blocked or scope.wildcard_blocks(name):
-            return (), 'dynamic_receiver' if attrs else 'shadowed'
+            return Lookup(reason='dynamic_receiver' if attrs else 'shadowed')
         if name in scope.imports:
             return self._external(scope.imports[name], attrs)
         definitions = scope.children.get(name, ())
         if not definitions:
-            return (), 'shadowed'
+            return Lookup(reason='shadowed')
         if not attrs:
             return self._functions(definitions)
         if len(attrs) == 1 and all(self.data.bodies[d].kind == 'class' for d in definitions):
             return self._members(definitions, attrs[0], False)
-        return (), 'dynamic_receiver'
+        return Lookup(reason='dynamic_receiver')
 
     ## Emit exactly one site, even when no candidate is supported.
     ## 每处调用仅生成一条记录，无候选时也保留。
@@ -222,7 +233,14 @@ class Resolver:
     #  @param call Collected call.
     #  @return Public site without syntax references.
     def resolve(self, call: Pending) -> CallSite:
-        targets, reason = self._lookup(call)
-        merged = merge_targets(targets)
-        status = 'ambiguous' if len(merged) > 1 else 'resolved' if merged else 'unresolved'
-        return CallSite(call.scope.owner, call.span, merged, status, reason)
+        result = self._lookup(call)
+        targets = merge_targets(result.targets)
+        reason = result.reason
+        if not targets:
+            status = 'unresolved'
+        elif result.uncertain or len(targets) > 1:
+            status = 'candidate'
+            reason = reason if result.uncertain and reason else 'multiple_targets'
+        else:
+            status = 'resolved'
+        return CallSite(call.scope.owner, call.span, targets, status, reason)

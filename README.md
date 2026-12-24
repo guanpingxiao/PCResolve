@@ -154,7 +154,7 @@ source directory as the project and import root.
 from pcresolve import CallGraphAnalyzer
 
 graph = CallGraphAnalyzer("/path/to/repo/src").build()
-edges = [(site.caller.fqn, site.span, target.callee.fqn, target.binding)
+edges = [(site.caller.fqn, site.span, target.callee.fqn, target.binding, site.status)
          for site, target in graph.iter_edges()]
 gaps = [site for site in graph.callsites if site.status == "unresolved"]
 ```
@@ -166,8 +166,10 @@ project and an import root. Each build takes a fresh snapshot. Optional `limits`
 accepts `AnalysisLimits`. Inspect `graph.diagnostics` for coverage gaps.
 
 Models are available from `pcresolve.callgraph`. Definitions include isolated
-functions. Each call site has zero, one or multiple internal targets
-(`unresolved`, `resolved`, `ambiguous`). Binding belongs to each target.
+functions. A site is `unresolved` when it has no internal target. Both `resolved`
+and `candidate` sites have at least one target and participate in `iter_edges()`.
+The experimental status `candidate` replaces `ambiguous` and includes uncertain
+dispatch even with one remaining target. Binding belongs to each target.
 `instance` and `class` supply an implicit first argument, `none` supplies none,
 and `unknown` leaves the convention open. A unique target can have unknown binding.
 

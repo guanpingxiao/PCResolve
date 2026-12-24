@@ -38,8 +38,8 @@ class CallTarget:
     binding: str
 
 
-## An explicit call, including unresolved and recursive calls.
-## 显式调用，包括未解析调用和递归调用。
+## Explicit call with resolved, candidate or unresolved dispatch.
+## 显式调用，区分确定目标、候选目标和未解析三种状态。
 @dataclass(frozen=True)
 class CallSite:
     caller: Definition

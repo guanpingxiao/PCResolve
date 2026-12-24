@@ -122,7 +122,7 @@ def test_candidate_specific_binding_and_conflicts(tmp_path):
     def run(self): self.h()
 """)
     site, = graph.callsites
-    assert site.status == 'ambiguous'
+    assert (site.status, site.reason) == ('candidate', 'multiple_targets')
     assert _targets(graph) == [[('main.C.h', 'instance'), ('main.C.h', 'class')]]
     first, second = site.targets
     assert list(graph.iter_edges()) == [(site, first), (site, second)]
@@ -184,7 +184,7 @@ def test_file_selection_and_module_conflicts(tmp_path):
     graph = CallGraphAnalyzer(tmp_path, source_files=[b, c, a, a], import_roots=roots).build()
     assert graph == CallGraphAnalyzer(tmp_path, import_roots=roots).build()
     assert len(graph.definitions) == 4
-    assert [s.status for s in graph.callsites] == ['resolved', 'ambiguous']
+    assert [s.status for s in graph.callsites] == ['resolved', 'candidate']
     assert {d.file_path for d in graph.diagnostics} == {'a/lib.py', 'b/lib.py'}
     assert not CallGraphAnalyzer(tmp_path, source_files=[]).build().definitions
     for kwargs in [dict(source_files=['../outside.py']), dict(import_roots=['a'])]:
