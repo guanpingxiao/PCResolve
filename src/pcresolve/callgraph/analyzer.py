@@ -134,7 +134,7 @@ class CallGraphAnalyzer:
         budget = AnalysisBudget(self.limits)
         data = Collection()
         hashes = self._collect(data, budget)
-        resolver = Resolver(data)
+        resolver = Resolver(data, budget)
         sites = []
         for pending in data.calls:
             budget.checkpoint()

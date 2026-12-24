@@ -1,0 +1,118 @@
+## @package pcresolve.callgraph.hierarchy
+#  Index static class hierarchies.
+#
+#
+#  Cache C3 orders per concrete class and preserve unknown ancestry as a boundary.
+#  按具体类缓存 C3 顺序，保留未知祖先形成的解析边界。
+
+
+
+from collections import Counter, defaultdict, deque
+
+
+# Keep object in the merge to detect inconsistent explicit object precedence.
+# 在合并时保留 object，以发现显式 object 顺序造成的冲突。
+OBJECT = object()
+
+
+## Merge parent orders and the declared base order without revisiting consumed tails.
+## 合并父类线性序列和声明顺序，避免重复扫描已消费的尾部。
+#
+#  @param parents Immediate bases in source order.
+#  @param orders Completed linearizations including the object sentinel.
+#  @param budget Build work budget.
+#  @return Merged ancestors or an empty tuple on conflict.
+def _merge(parents, orders, budget):
+    if len(parents) == 1:
+        return orders[parents[0]]
+    sequences = [deque(orders[p]) for p in parents] + [deque(parents)]
+    tails = Counter(item for seq in sequences for item in list(seq)[1:])
+    result = []
+    while any(sequences):
+        budget.checkpoint(len(sequences))
+        head = next((s[0] for s in sequences if s and not tails[s[0]]), None)
+        if head is None:
+            return ()
+        result.append(head)
+        for seq in sequences:
+            if seq and seq[0] is head:
+                seq.popleft()
+                if seq:
+                    tails[seq[0]] -= 1
+    return tuple(result)
+
+
+## Build-local class lookup using lexical definition identities.
+## 本次构图的类查找，以词法定义身份区分同名类。
+class Hierarchy:
+    ## Process bases before children, leaving cycles and their dependents incomplete.
+    ## 从基类到派生类处理，环及依赖环的类保持不完整。
+    #
+    #  @param data Collected definition bodies.
+    #  @param resolve_base Lexical and import lookup for one base expression.
+    #  @param budget Shared analysis budget.
+    #  @return None
+    def __init__(self, data, resolve_base, budget):
+        self.bodies = data.bodies
+        self.orders = {OBJECT: (OBJECT,)}
+        self.overrides = defaultdict(set)
+        self.budget = budget
+        parents = {}
+        children = defaultdict(list)
+        pending = {}
+        for body in data.bodies.values():
+            if body.kind != 'class':
+                continue
+            budget.checkpoint()
+            bases = tuple(resolve_base(body, expr) for expr in body.bases) or (OBJECT,)
+            parents[body] = bases
+            pending[body] = sum(p is not OBJECT for p in bases)
+            for base in bases:
+                if base is not None and base is not OBJECT:
+                    children[base].append(body)
+
+        ready = deque(c for c in parents if not pending[c])
+        while ready:
+            body = ready.popleft()
+            bases = parents[body]
+            budget.checkpoint()
+            if len(set(bases)) == len(bases) and all(self.orders.get(p) for p in bases):
+                order = _merge(bases, self.orders, budget)
+                if order:
+                    self.orders[body] = (body,) + order
+                    for base in order[:-1]:
+                        self.overrides[base].update(body.children)
+                        self.overrides[base].update(body.blocked)
+                        self.overrides[base].update(body.imports)
+            for child in children[body]:
+                pending[child] -= 1
+                if not pending[child]:
+                    ready.append(child)
+
+    ## Stop at the first binding, including a descriptor or a known replacement.
+    ## 首个绑定即停止，包括描述符和已知改写。
+    #
+    #  @param body Starting class.
+    #  @param name Requested method.
+    #  @param skip Start after the lexical class for zero-argument super.
+    #  @return Defining method scopes and an optional lookup boundary.
+    def find(self, body, name, skip=False):
+        order = self.orders.get(body)
+        # Even incomplete hierarchies retain their unambiguous direct members.
+        # 层次不完整时仍保留明确的直接成员。
+        sequence = order or (body,)
+        for index, owner in enumerate(sequence):
+            if owner is OBJECT or (skip and not index):
+                continue
+            self.budget.checkpoint()
+            symbol = owner.owner.qualname.rsplit('.', 1)[-1]
+            if ((symbol, name) in owner.parent.writes
+                    or name in owner.blocked or name in owner.imports):
+                return (), 'shadowed'
+            members = owner.children.get(name)
+            if members:
+                methods = tuple(self.bodies[d] for d in members)
+                if any(m.kind != 'function' or m.descriptor == 'property' for m in methods):
+                    return (), 'dynamic_receiver'
+                return methods, None
+        return (), 'missing' if order else 'incomplete_mro'

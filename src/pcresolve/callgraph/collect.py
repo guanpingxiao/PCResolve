@@ -41,6 +41,8 @@ class Scope:
     writes: set = field(default_factory=set)
     receiver: str = ''
     descriptor: str = 'none'
+    bases: tuple = ()
+    class_keywords: bool = False
 
     ## Only an unconditional later binding can supersede a wildcard import.
     ## 只有后续无条件绑定才能覆盖通配导入带来的不确定性。
@@ -165,6 +167,9 @@ class Collection:
         body = Scope(parent.module, owner, parent, kind)
         if kind == 'function':
             _parameters(node, body)
+        else:
+            body.bases = tuple(node.bases)
+            body.class_keywords = bool(node.keywords)
         if name in parent.imports or name == parent.receiver:
             parent.blocked.add(name)
             if name == parent.receiver:

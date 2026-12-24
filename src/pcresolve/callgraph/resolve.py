@@ -14,6 +14,7 @@ from typing import Iterable, Optional
 from pcresolve.facts.call_resolution import Candidates, DefinitionIndex
 
 from .collect import Collection, Pending, Scope
+from .hierarchy import OBJECT, Hierarchy
 from .model import CallSite, CallTarget
 
 
@@ -73,8 +74,9 @@ class Resolver:
     ## 建立稳定导入表并排除有冲突的模块绑定。
     #
     #  @param data Collected module and body facts.
+    #  @param budget Shared build budget.
     #  @return None
-    def __init__(self, data: Collection):
+    def __init__(self, data: Collection, budget):
         self.data = data
         self.index = DefinitionIndex(data.records)
         for body in data.bodies.values():
@@ -88,6 +90,7 @@ class Resolver:
                 body.receiver = ''
         self.imports = {name: roots[0].imports for name, roots in data.modules.items()
                         if len(roots) == 1}
+        self.hierarchy = Hierarchy(data, self._base, budget)
 
     ## Reject ambiguous re-exports and missing alternatives in duplicate modules.
     ## 阻断冲突的再导出，以及重名模块中仅部分存在的目标。
@@ -122,40 +125,92 @@ class Resolver:
         matches = tuple(d for d in found.matches if self.data.bodies[d].parent.kind == 'module')
         return Candidates(matches, '' if matches else 'missing')
 
-    ## Resolve a direct member for every possible class.
-    ## 为每个可能的类解析其直接成员。
+    ## Look up a stable class name without following values or arbitrary attributes.
+    ## 仅追踪稳定类名，不跟随变量值或任意属性。
+    #
+    #  @param context Lexical environment of the expression.
+    #  @param expr Possible qualified class reference.
+    #  @param hidden Comprehension masks.
+    #  @return Unique class body, or None.
+    def _class_ref(self, context, expr, hidden=()):
+        attrs = []
+        while isinstance(expr, ast.Attribute):
+            attrs.append(expr.attr)
+            expr = expr.value
+        if not isinstance(expr, ast.Name) or expr.id in hidden:
+            return None
+        name = expr.id
+        scope = _binding(context, name)
+        if not scope or name in scope.blocked or scope.wildcard_blocks(name):
+            return None
+        if attrs and ((name, attrs[-1]) in scope.writes or (name, attrs[-1]) in context.writes):
+            return None
+        if name in scope.imports:
+            path = '.'.join([scope.imports[name], *reversed(attrs)])
+            cls = self._imported(path, 'class').unique
+            return self.data.bodies.get(cls)
+        definitions = scope.children.get(name, ())
+        if not attrs and len(definitions) == 1:
+            body = self.data.bodies[definitions[0]]
+            if body.kind == 'class':
+                return body
+        return None
+
+    ## Resolve direct bases where the class statement executes.
+    ## 在类语句执行的环境中解析直接基类。
+    #
+    #  @param body Derived class scope.
+    #  @param expr Base expression.
+    #  @return Class body, builtin object sentinel or unknown boundary.
+    def _base(self, body, expr):
+        if (isinstance(expr, ast.Name) and expr.id == 'object'
+                and not _binding(body.parent, 'object')):
+            return OBJECT
+        return self._class_ref(body.parent, expr)
+
+    ## Resolve only a trustworthy, unmasked zero-argument super receiver.
+    ## 仅解析接收者可信且未被遮蔽的零参数 super。
+    #
+    #  @param call Outer method call.
+    #  @param expr Receiver call.
+    #  @param name Requested method name.
+    #  @return Method targets or a receiver boundary.
+    def _call_receiver(self, call, expr, name):
+        scope = call.scope
+        if (isinstance(expr.func, ast.Name) and expr.func.id == 'super'
+                and not expr.args and not expr.keywords and scope.receiver
+                and 'super' not in call.hidden and not _binding(scope, 'super')):
+            return self._members([scope.parent.owner], name,
+                                 scope.descriptor == 'instance', skip=True)
+        return Lookup(reason='dynamic_receiver')
+
+    ## Resolve methods without expanding dispatch to subclasses.
+    ## 查找方法，不扩展到子类分派目标。
     #
     #  @param classes Class definitions.
     #  @param name Member name.
     #  @param instance Whether access goes through an instance.
+    #  @param lexical Mark observed overrides on lexical receivers.
+    #  @param skip Start after the lexical class.
     #  @return Targets and optional boundary.
-    def _members(self, classes, name, instance):
+    def _members(self, classes, name, instance, lexical=False, skip=False):
         targets = []
+        reason = 'lexical_receiver' if lexical else None
         for cls in classes:
             body = self.data.bodies[cls]
-            # The defining scope can replace a member before another module imports it.
-            # 其他模块导入类之前，定义作用域可能已替换成员。
-            if (cls.qualname.split('.')[-1], name) in body.parent.writes:
-                return Lookup(reason='shadowed')
-            if name in body.blocked or name in body.imports:
-                return Lookup(reason='shadowed')
-            if name not in body.children:
-                return Lookup(reason='dynamic_receiver')
-            for callee in body.children[name]:
-                method = self.data.bodies[callee]
-                if method.kind != 'function':
-                    return Lookup(reason='unknown')
-                # A property call invokes the getter's result, not the getter itself.
-                # 属性调用的目标是取值结果，不能直接连到取值函数。
-                if method.descriptor == 'property':
-                    return Lookup(reason='dynamic_receiver')
+            methods, boundary = self.hierarchy.find(body, name, skip)
+            if not methods:
+                return Lookup(reason='shadowed' if boundary == 'shadowed' else 'dynamic_receiver')
+            if lexical and name in self.hierarchy.overrides.get(body, ()):
+                reason = 'known_override'
+            for method in methods:
                 # Explicit class access leaves an ordinary first argument unbound.
                 # 通过类显式访问普通方法时，首参由调用者提供。
                 binding = method.descriptor
                 if binding == 'instance' and not instance:
                     binding = 'none'
-                targets.append(CallTarget(callee, binding))
-        return Lookup(tuple(targets), uncertain=len(classes) > 1)
+                targets.append(CallTarget(method.owner, binding))
+        return Lookup(tuple(targets), reason, len(classes) > 1 or reason == 'known_override')
 
     ## Distinguish imported functions from methods of imported classes.
     ## 区分导入的函数和导入类的方法。
@@ -200,6 +255,8 @@ class Resolver:
             attrs.append(expr.attr)
             expr = expr.value
         attrs.reverse()
+        if isinstance(expr, ast.Call) and len(attrs) == 1:
+            return self._call_receiver(call, expr, attrs[0])
         if not isinstance(expr, ast.Name):
             return Lookup(reason='dynamic_receiver' if attrs else 'unknown')
         name = expr.id
@@ -211,9 +268,8 @@ class Resolver:
         if attrs and ((name, attrs[0]) in call.scope.writes or (name, attrs[0]) in scope.writes):
             return Lookup(reason='shadowed')
         if scope.receiver == name and len(attrs) == 1:
-            result = self._members(
-                [scope.parent.owner], attrs[0], scope.descriptor == 'instance')
-            return result if result.reason else Lookup(result.targets, 'lexical_receiver')
+            return self._members([scope.parent.owner], attrs[0],
+                                 scope.descriptor == 'instance', lexical=True)
         if name in scope.blocked or scope.wildcard_blocks(name):
             return Lookup(reason='dynamic_receiver' if attrs else 'shadowed')
         if name in scope.imports:

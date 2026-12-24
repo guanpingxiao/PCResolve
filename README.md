@@ -179,10 +179,12 @@ columns at zero, with an exclusive end. Check `graph.source_hashes` against the
 SHA-256 of the UTF-8 encoded text read by `tokenize.open` before reusing locations.
 Reject missing end positions, ambiguous matches and stale source.
 
-Lookup covers lexical functions, explicit imports and direct class members.
+Lookup covers lexical functions, explicit imports, direct class members,
+static C3 inheritance and zero-argument `super()` in supported methods.
 `lexical_receiver` identifies a first-parameter lookup in the defining class.
-Overrides, inherited dispatch, arbitrary objects and factory results can leave
-gaps. Constructor calls do not synthesize edges to initialization methods.
+Known subclass overrides make lexical dispatch a candidate. The graph retains
+the lexical target without enumerating subclasses. Incomplete hierarchies,
+arbitrary objects and factory results can leave gaps.
 Module and class bodies, decorators, defaults, annotations and lambda bodies
 are excluded. Missing edges cannot establish that a target is unreachable.
 
