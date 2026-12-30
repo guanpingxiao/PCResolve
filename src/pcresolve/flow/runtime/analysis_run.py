@@ -159,7 +159,13 @@ class FlowRunMixin:
         self._query_fact_budgets = (max_functions, max_call_contexts)
         # Resolve entry aliases, constructors and inherited methods only with unique evidence.
         # 仅在证据唯一时解析入口别名、构造函数和继承方法。
-        matches = [(r, n) for r, n in self.definitions if _matches(r, entry)]
+        # Index only ordinary selectors. Keep duplicate candidates in definition order.
+        # 仅对常规选择器使用索引，保留重复定义及其顺序。
+        candidates = self.definitions
+        if (type(entry) is FunctionRef and type(entry.module) is str and entry.module
+                and type(entry.qualname) is str and entry.qualname):
+            candidates = self._definition_index.find(entry.module, entry.qualname)
+        matches = [(r, n) for r, n in candidates if _matches(r, entry)]
         entry_binding = None
         entry_alias = None
         if not matches and not entry.file_path and not entry.lineno:
