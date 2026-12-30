@@ -372,11 +372,19 @@ module-binding rewrites invalidate the callable indexes.
 
 Repeated `FlowAnalyzer.analyze()` calls reuse the latest source definition,
 import, and module indexes when all source documents, the source set, and ordered
-import roots are unchanged. Each call still rereads source contents, including
+import roots are unchanged. By default, each call rereads source contents, including
 files with unchanged size and mtime. Changed, added, removed, or unreadable files
 invalidate the generation. Query summaries, contexts, budget counters, effect
 facts, and returned-object facts reset for every analysis, including cache hits.
 This reuse is local to one analyzer and adds no public session or output fields.
+
+Qualified function entries use ordered candidates from the definition index.
+Queries without cooperative limits can reuse global rebinding evidence from a
+complete index. Each result receives independent records. With the keyword-only
+`fixed_snapshot=True` option, a stable batch also reuses its primary source
+snapshot. File membership, root order and read policy still govern reuse.
+Cooperative limits retain full refresh and accounting. See the
+[batch requirements](value-flow.md#source-scope-and-further-expansion).
 
 When one Flow source changes, definition collection, imports and binding syntax
 facts are rebuilt only for changed files. Unchanged files retain facts keyed by

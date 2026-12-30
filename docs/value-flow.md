@@ -417,9 +417,30 @@ definitions, but cannot remove unsupported-language or external-library
 boundaries. Whole-project mode currently parses/indexes available files before
 generating reachable flow summaries; it can cost more than single-file mode.
 Repeated analyses on the same `FlowAnalyzer` reuse unchanged source indexes.
-Every analysis still reads current file contents and starts fresh query caches
-and budgets. Source or import-root changes rebuild the index; changing depth,
-budgets, or contracts always produces a new analysis snapshot.
+By default, each query checks current file contents. Each analysis starts
+with fresh propagation state and budgets, even when the index is reused.
+
+For a batch of queries over stable primary sources, pass the keyword-only
+option `fixed_snapshot=True` when creating the analyzer.
+
+```python
+analyzer = FlowAnalyzer(source_files=files, import_roots=roots, fixed_snapshot=True)
+for entry in entries:
+    result = analyzer.analyze(entry, max_depth=1)
+```
+
+The first query builds the index lazily. Subsequent queries can reuse that
+primary snapshot while the file set, ordered roots and read policy stay the
+same. Adding new files invalidates reuse. Failed reads are retried.
+Cooperative limits (`analysis_limits`) retain normal refresh and work accounting.
+Depth, function and call-context limits still apply to each query.
+
+Use one analyzer per source version and batch. With this option, edits,
+deletions and replacements at the same path can go unnoticed. Verify inputs
+before and after the batch if needed and discard the results if they changed.
+Keep the default (`fixed_snapshot=False`) for live edits. There is no atomic
+filesystem snapshot or automatic end-of-batch check. Independent probes and
+supporting-source validation continue to read their inputs as required.
 
 Consumers preparing source syntax before value-flow analysis may explicitly pass
 a run-local `pcresolve.frontend.source_snapshot.SourceStore` as `source_store=store` to
@@ -2489,11 +2510,12 @@ For a closed set of undecorated module source functions, an unshadowed
 Other values retain their existing boundaries; arbitrary user protocols are
 not assumed harmless.
 
-The same analyzer can process edited source files. It rereads every selected
-file, reuses syntax/index facts from unchanged documents and rebuilds changed
+In the default mode, the analyzer processes edits by rereading every selected
+file. It reuses syntax/index facts from unchanged documents and rebuilds changed
 file facts. Semantic contexts, effects and return summaries remain query-local.
 Import-root changes, unavailable sources and changes with identical size/mtime
-are checked against the actual source version.
+are checked against the actual source version. For fixed snapshots, create
+a new analyzer after editing any primary source file.
 
 Function summaries optionally expose `mapping_key_accesses`. A `key_local`
 footprint lists every syntactic access to a `**kwargs` capture when all of them

@@ -56,6 +56,25 @@ def _attribute_write_roots(node):
 ## 构建单个 FlowAnalyzer 拥有的源码和定义索引。
 class SourceIndexMixin:
 
+    ## Select the primary snapshot without changing independent source readers.
+    ## 选择主源码快照，保持独立源码读取路径不变。
+    #
+    #  @param previous Snapshot of the last complete index, or None.
+    #  @return A reusable fixed snapshot or a fresh capture.
+    def _primary_snapshot(self, previous):
+        files = sorted(self.files)
+        if self._analysis_budget is not None:
+            return self._source_store.snapshot(files, FLOW_SOURCE, budget=self._analysis_budget)
+
+        # Retry failed reads even when the batch promises stable inputs.
+        # 即使调用方承诺输入稳定，仍重试先前失败的文件读取。
+        if (self._fixed_snapshot and previous is not None
+                and previous.files == tuple(files) and previous.policy == FLOW_SOURCE
+                and self._indexed_roots == tuple(self.roots)
+                and all(doc.error_stage != 'read' for doc in previous.documents.values())):
+            return previous
+        return self._source_store.snapshot(files, FLOW_SOURCE)
+
     ## Build a source generation and reset per-query analysis state.
     ## 构建源码生成版本并重置每次查询的分析状态。
     #
@@ -163,11 +182,8 @@ class SourceIndexMixin:
         # 确认整个源码代次一致后才恢复模板，刷新失败时不沿用旧证据。
         previous_rebindings = getattr(self, '_global_rebinding_cache', None)
         self._global_rebinding_cache = None
-        self._source_snapshot = (
-            self._source_store.snapshot(sorted(self.files), FLOW_SOURCE, budget=self._analysis_budget)
-            if self._analysis_budget is not None
-            else self._source_store.snapshot(sorted(self.files), FLOW_SOURCE))
         previous = getattr(self, '_indexed_snapshot', None)
+        self._source_snapshot = self._primary_snapshot(previous)
         if same_generation(previous, self._source_snapshot,
                            self._indexed_roots if previous is not None else (), self.roots):
             self._global_rebinding_cache = previous_rebindings

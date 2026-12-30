@@ -241,12 +241,17 @@ class FlowAnalyzer(SourceIndexMixin, ClassFactsMixin, ProofContextMixin, FlowRun
     #  @param parameter_shapes Opt-in trusted parameter shape contracts.
     #  @param analysis_limits Optional cooperative resource limits for each analyze().
     #  @param support_source_protocols Opt in to separately versioned dependency protocol proofs.
-    #  @param source_store Optional run-local SourceStore; reads still refresh content.
+    #  @param source_store Optional run-local SourceStore for source reads.
     #  @param target_python_version Target (major, minor, micro) tuple, or None if unknown.
+    #  @param fixed_snapshot Reuse stable primary sources on unbudgeted queries.
     #  @return None
     def __init__(self, source_files=None, import_roots=None, project_root=None,
                  return_summaries=None, parameter_shapes=None, analysis_limits=None,
-                 support_source_protocols=False, source_store=None, target_python_version=None):
+                 support_source_protocols=False, source_store=None, target_python_version=None,
+                 *, fixed_snapshot=False):
+        if type(fixed_snapshot) is not bool:
+            raise ValueError('fixed_snapshot must be bool')
+        self._fixed_snapshot = fixed_snapshot
         if type(support_source_protocols) is not bool:
             raise ValueError('support_source_protocols must be bool')
         self.support_source_protocols = support_source_protocols

@@ -81,3 +81,26 @@ def test_experimental_callgraph_signature_and_unrelated_additions_are_checked():
     diff = RUNNER.compare(_baseline(), current)['exports']
     assert diff['added'] == ['unexpected']
     assert diff['changed']['CallGraphAnalyzer']['issues'] == ['signature']
+
+
+def test_flow_analyzer_requires_only_the_exact_keyword_extension():
+    baseline = _baseline()
+    prefix = baseline['exports']['FlowAnalyzer']['signature'][:-1]
+    expected = prefix + ', target_python_version=None, *, fixed_snapshot=False)'
+    current = RUNNER.manifest()
+    export = current['exports']['FlowAnalyzer']
+    assert export['signature'] == expected
+    for signature in (
+        prefix + ')',
+        prefix + ', target_python_version=None)',
+        prefix + ', *, fixed_snapshot=False)',
+        expected.replace('*, ', ''),
+        expected.replace('snapshot=False', 'snapshot=True'),
+        expected.replace('source_files=None, import_roots=None', 'import_roots=None'),
+        expected.replace('project_root=None', 'project_root=0'),
+        expected.replace('source_files=None, import_roots', 'import_roots=None, source_files'),
+        expected[:-1] + ', other=None)',
+    ):
+        export['signature'] = signature
+        diff = RUNNER.compare(baseline, current)
+        assert 'signature' in diff['exports']['changed']['FlowAnalyzer']['issues']
