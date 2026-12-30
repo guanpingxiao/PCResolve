@@ -159,6 +159,10 @@ class SourceIndexMixin:
         self._context_enter_cache = {}
         self._context_enter_stack = []
         self._context_exit_stack = []
+        # Restore the template only after confirming the entire generation.
+        # 确认整个源码代次一致后才恢复模板，刷新失败时不沿用旧证据。
+        previous_rebindings = getattr(self, '_global_rebinding_cache', None)
+        self._global_rebinding_cache = None
         self._source_snapshot = (
             self._source_store.snapshot(sorted(self.files), FLOW_SOURCE, budget=self._analysis_budget)
             if self._analysis_budget is not None
@@ -166,6 +170,7 @@ class SourceIndexMixin:
         previous = getattr(self, '_indexed_snapshot', None)
         if same_generation(previous, self._source_snapshot,
                            self._indexed_roots if previous is not None else (), self.roots):
+            self._global_rebinding_cache = previous_rebindings
             for name, value in previous_source_facts.items():
                 setattr(self, name, value)
             # Runtime namespace writes depend only on this immutable source

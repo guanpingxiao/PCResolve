@@ -364,6 +364,12 @@ class ProofContextMixin:
     #
     #  @return Ordered rebinding fact records.
     def _module_global_rebindings(self):
+        # A cooperative budget must still charge every binding, including cache hits.
+        # 有协作式预算时仍须逐条计量，不能用缓存跳过遍历。
+        reusable = self._analysis_budget is None and self._indexed_snapshot is not None
+        if reusable and self._global_rebinding_cache is not None:
+            return copy.deepcopy(self._global_rebinding_cache)
+
         result = []
         for module, bodies in sorted(self.module_bodies.items()):
             for (path, _), bindings in zip(bodies, self.import_binding_facts.get(module, [])):
@@ -378,6 +384,8 @@ class ProofContextMixin:
                                 'col_offset': statement.col_offset, 'end_lineno': statement.end_lineno,
                                 'end_col_offset': statement.end_col_offset} for statement in declarations],
                             'source_hash': self.hashes[path]})
+        if reusable:
+            self._global_rebinding_cache = copy.deepcopy(result)
         return result
 
     ## Resolve a class name in a caller's lexical and import context.
