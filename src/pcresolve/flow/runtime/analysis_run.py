@@ -93,10 +93,12 @@ class FlowRunMixin:
                 continue
             reachable.add(module)
             for imported in self.imports.get(module, {}).values():
-                target = next((candidate for candidate in sorted(
-                    known, key=len, reverse=True)
-                    if imported == candidate or imported.startswith(candidate + '.')), None)
-                if target is not None and target not in reachable:
+                # Try exact names before enclosing modules, preserving dotted boundaries.
+                # 先匹配完整名称，再逐级查找上层模块，避免误匹配同名前缀。
+                target = imported
+                while target not in known and '.' in target:
+                    target = target.rpartition('.')[0]
+                if target in known and target not in reachable:
                     pending.append(target)
         return reachable
 
