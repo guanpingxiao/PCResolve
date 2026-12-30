@@ -83,12 +83,13 @@ def writes(analyzer):
                     names = set(imports.get(value.id, ())) | {module + '.' + value.id}
                     return set(namespaces.get(value.id, ())) | {
                         (name, 'module' if name in module_names else 'class') for name in names
-                        if name in module_names | class_names}
+                        if name in module_names or name in class_names}
                 if isinstance(value, ast.Attribute):
                     return {(owner + '.' + value.attr, 'module' if owner + '.' + value.attr in
                              module_names else 'class') for owner, kind in reference(value.value)
                             if kind in ('module', 'class')
-                            and owner + '.' + value.attr in module_names | class_names}
+                            and (owner + '.' + value.attr in module_names
+                                 or owner + '.' + value.attr in class_names)}
                 if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
                         and value.func.id == 'globals' and not value.args and not value.keywords):
                     return {(module, 'dictionary')}
