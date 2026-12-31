@@ -117,12 +117,11 @@ class SourceIndexMixin:
             runtime_namespace_cache
             if self._analysis_budget is None and runtime_namespace_cache is not False
             else False)
-        # Syntax facts depend only on this source generation. They stay valid
-        # across unbudgeted queries even though every query owns its propagation
-        # budget and incoming contexts.
-        # 语法事实只依赖当前源码代次；在无协作预算时，不同查询可复用它们。
+        # Keep source templates separate from the facts materialized by this query.
+        # Only an unbudgeted query on the same complete index can restore them.
+        # 源码模板与本次查询已使用的事实分开，仅在同一完整索引且无协作预算时恢复。
         generation_fact_names = ('_scope_fact_cache', '_builtin_scope_cache',
-                                 '_builtin_module_cache')
+                                 '_builtin_module_cache', '_class_binding_write_template')
         previous_generation_facts = (
             {name: getattr(self, name) for name in generation_fact_names if hasattr(self, name)}
             if self._analysis_budget is None else {})
@@ -149,6 +148,7 @@ class SourceIndexMixin:
         self._class_effect_fact_steps = 2000
         self._fact_functions = 500
         self._fact_calls = 2000
+        self._class_binding_write_template = None
         self._class_binding_write_cache = None
         self._class_binding_escape_cache = None
         self._class_binding_escape_scan = False

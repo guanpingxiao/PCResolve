@@ -725,7 +725,23 @@ class ClassFactsMixin:
             return [], True
         self._class_binding_escape_scan = include_escapes
         try:
-            result = self._class_binding_write_scan(include_escapes, private_result)
+            # A nested ordinary request must still perform the guard transition above.
+            # 嵌套的普通写入请求即使命中模板，也必须保留上面的重入状态切换。
+            reuse_writes = (not include_escapes and private_result is None
+                            and self._analysis_budget is None
+                            and self._indexed_snapshot is not None)
+            template = self._class_binding_write_template if reuse_writes else None
+            if template is not None and template[0] == _CLASS_BINDING_NODE_LIMIT:
+                _, records, truncated = template
+                result = list(records), truncated
+            else:
+                result = self._class_binding_write_scan(include_escapes, private_result)
+                if reuse_writes:
+                    # A bounded prefix is deterministic only at its original limit.
+                    # 固定上限下的有序前缀可复用，必须同时保留截断标识。
+                    records, truncated = result
+                    self._class_binding_write_template = (
+                        _CLASS_BINDING_NODE_LIMIT, tuple(records), truncated)
         finally:
             self._class_binding_escape_scan = False
         if private_result is None:
