@@ -13,7 +13,7 @@ import builtins
 
 import os
 
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 
 from pcresolve.flow.model.results import FunctionRef
 
@@ -45,6 +45,15 @@ _BUILTIN_SCOPE = replace(FLOW_SCOPE, descend_lambdas=False,
                         include_comprehension_targets=False,
                         include_except_targets=True, import_from_root=False)
 
+
+
+## Retain the exact debit and ordered evidence of one complete escape scan unit.
+## 保存逃逸扫描完整处理一个文件的实际扣费与有序证据。
+@dataclass(frozen=True)
+class _EscapeFile:
+    cost: int
+    records: tuple
+    conditional: bool
 
 
 ## Deduplicate values while retaining their first occurrence order.
@@ -760,6 +769,12 @@ class ClassFactsMixin:
     def _class_binding_write_scan(self, include_escapes, private_result):
         writes, remaining = [], [_CLASS_BINDING_NODE_LIMIT]
         closure_bindings = {}
+        cache = (self._class_binding_escape_files
+                 if include_escapes and private_result is None
+                 and self._analysis_budget is None and self._indexed_snapshot is not None
+                 else None)
+        staged = {}
+        namespace_unset = cache is not None and self._class_type_test_namespace is None
 
         ## Find the unique source class owning a qualified method.
         ## 查找限定方法所属的唯一源码类。
@@ -815,6 +830,7 @@ class ClassFactsMixin:
         #  @param contained_only Treat candidates as contained exposures.
         #  @return Potentially exposed class identities.
         def exposed(expression, ref, aliases, held, result_only=False, contained_only=False):
+            nonlocal metadata, type_test
             # Containment is an escape hazard, never an exact class identity.
             # 容器持有表示可能逃逸，不能据此断言精确类标识。
             found, pending = [], [(expression, aliases, held, result_only)]
@@ -829,13 +845,18 @@ class ClassFactsMixin:
                     # Returning a call does not itself prove a returned class.
                     # Calls and their arguments are inspected separately below.
                     continue
-                if (isinstance(child, ast.Attribute)
-                        and native_function_scalar(self, child,
-                            lambda value: identity(value, ref, names))):
-                    # This scalar projection grants no class/method alias.
-                    # Other escapes and every visible writer stay in the scan;
-                    # consumers still require the complete closed-use invariant.
-                    continue
+                if isinstance(child, ast.Attribute):
+                    # Even a failed metadata proof can spend this entry's class budget.
+                    # 元数据证明即使失败也可能消耗本入口的类效果额度。
+                    if (child.attr in ('__name__', '__doc__', '__module__', '__qualname__')
+                            and isinstance(child.value, ast.Attribute)):
+                        metadata = True
+                    if native_function_scalar(self, child,
+                            lambda value: identity(value, ref, names)):
+                        # This scalar projection grants no class/method alias.
+                        # Other escapes and every visible writer stay in the scan;
+                        # consumers still require the complete closed-use invariant.
+                        continue
                 if (private_result is not None and isinstance(child, ast.Call)
                         and isinstance(child.func, ast.Attribute)
                         and isinstance(child.func.value, ast.Call)):
@@ -876,12 +897,16 @@ class ClassFactsMixin:
                     # returns and writes in that future body are scanned below.
                     pending.append((child.body, local, retained, True))
                     continue
-                if isinstance(child, ast.Call) and native_class_operand(self, ref, child, names):
-                    # The tested value still evaluates normally; nested calls
-                    # can expose a class even though the native class operand
-                    # itself does not pass to a user __instancecheck__ hook.
-                    pending.append((child.args[0], names, captures, projection))
-                    continue
+                if isinstance(child, ast.Call):
+                    if (isinstance(child.func, ast.Name)
+                            and child.func.id in ('isinstance', 'issubclass')):
+                        type_test = True
+                    if native_class_operand(self, ref, child, names):
+                        # The tested value still evaluates normally; nested calls
+                        # can expose a class even though the native class operand
+                        # itself does not pass to a user __instancecheck__ hook.
+                        pending.append((child.args[0], names, captures, projection))
+                        continue
                 if isinstance(child, (ast.Name, ast.Attribute)):
                     if not contained_only:
                         found.extend(identity(child, ref, names))
@@ -910,6 +935,7 @@ class ClassFactsMixin:
         #  @param held Captured class identities.
         #  @return None
         def walk(node, ref, aliases, held):
+            nonlocal type_test
             # These leaves cannot contain an import, class reference, closure or
             # effect. Inspect their parent operations, not repeated literal data.
             if isinstance(node, _CLASS_BINDING_IRRELEVANT_LEAVES):
@@ -989,6 +1015,9 @@ class ClassFactsMixin:
                 if isinstance(node, ast.Call):
                     escape(exposed(node.func, ref, aliases, held, contained_only=True), ref, node)
                     arguments = list(node.args) + [keyword.value for keyword in node.keywords]
+                    if (isinstance(node.func, ast.Name)
+                            and node.func.id in ('isinstance', 'issubclass')):
+                        type_test = True
                     if native_class_operand(self, ref, node, aliases):
                         arguments = arguments[:1]
                     for argument in arguments:
@@ -1018,7 +1047,33 @@ class ClassFactsMixin:
 
         for module, bodies in self.module_bodies.items():
             for path, body in bodies:
+                key = module, path
+                saved = cache.get(key) if cache is not None else None
+                # An initial False may be a recursion guard. Only a transition in a
+                # preceding file proves the check returned. Builtin lookup then reads
+                # generation facts and a completed runtime namespace before stopping.
+                # 初始 False 可能是重入占位。仅接受此前文件已完成的状态转换，
+                # 此时内建查找只读同代事实和已完成的运行时命名空间，随后即停止。
+                stable_false = (namespace_unset and self._class_type_test_namespace is False
+                                and isinstance(self._runtime_namespace_cache, tuple))
+                if (saved is not None and (not saved.conditional or stable_false)
+                        and remaining[0] >= saved.cost):
+                    writes.extend(saved.records)
+                    remaining[0] -= saved.cost
+                    continue
+
+                before, offset = remaining[0], len(writes)
+                metadata = type_test = False
                 aliases, held = {}, {}
                 for statement in body:
                     walk(statement, FunctionRef(module, '', path), aliases, held)
+                if (cache is not None and remaining[0] >= 0 and not metadata
+                        and (not type_test or stable_false)):
+                    staged[key] = _EscapeFile(before - remaining[0], tuple(writes[offset:]),
+                                              type_test)
+
+        # Commit complete files only on normal return, including a bounded prefix.
+        # 正常返回才发布完整文件，允许保留截断位置之前的完整前缀。
+        if staged:
+            cache.update(staged)
         return writes, remaining[0] < 0

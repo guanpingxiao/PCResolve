@@ -121,7 +121,8 @@ class SourceIndexMixin:
         # Only an unbudgeted query on the same complete index can restore them.
         # 源码模板与本次查询已使用的事实分开，仅在同一完整索引且无协作预算时恢复。
         generation_fact_names = ('_scope_fact_cache', '_builtin_scope_cache',
-                                 '_builtin_module_cache', '_class_binding_write_template')
+                                 '_builtin_module_cache', '_class_binding_write_template',
+                                 '_class_binding_escape_files')
         previous_generation_facts = (
             {name: getattr(self, name) for name in generation_fact_names if hasattr(self, name)}
             if self._analysis_budget is None else {})
@@ -149,6 +150,7 @@ class SourceIndexMixin:
         self._fact_functions = 500
         self._fact_calls = 2000
         self._class_binding_write_template = None
+        self._class_binding_escape_files = {}
         self._class_binding_write_cache = None
         self._class_binding_escape_cache = None
         self._class_binding_escape_scan = False
