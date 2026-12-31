@@ -70,6 +70,19 @@ class SourceStore:
         self._cache = {}
         self._cache_policies = {}
 
+    ## Check whether a capture would preserve the selected cache on stable input.
+    ## 检查源码稳定时重新捕获快照是否会保持当前缓存不变。
+    #
+    #  @param snapshot Previously captured source selection.
+    #  @return True only for the same documents and policies with no extra paths.
+    def _matches_snapshot(self, snapshot):
+        if len(self._cache) != len(snapshot.documents):
+            return False
+        return all(self._cache.get(path) is document
+                   and self._cache_policies.get(path) == snapshot.policy
+                   and document.error_stage != 'read'
+                   for path, document in snapshot.documents.items())
+
     ## Capture files in caller-selected order without discovering extra sources.
     ## 按调用方选定的顺序捕获文件，不额外发现源码。
     #

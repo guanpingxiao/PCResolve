@@ -66,14 +66,26 @@ class SourceIndexMixin:
         if self._analysis_budget is not None:
             return self._source_store.snapshot(files, FLOW_SOURCE, budget=self._analysis_budget)
 
-        # Retry failed reads even when the batch promises stable inputs.
-        # 即使调用方承诺输入稳定，仍重试先前失败的文件读取。
-        if (self._fixed_snapshot and previous is not None
-                and previous.files == tuple(files) and previous.policy == FLOW_SOURCE
-                and self._indexed_roots == tuple(self.roots)
-                and all(doc.error_stage != 'read' for doc in previous.documents.values())):
+        if (not self._fixed_snapshot or previous is None
+                or previous.files != tuple(files) or previous.policy != FLOW_SOURCE
+                or self._indexed_roots != tuple(self.roots)):
+            return self._source_store.snapshot(files, FLOW_SOURCE)
+        if self._source_store._matches_snapshot(previous):
             return previous
-        return self._source_store.snapshot(files, FLOW_SOURCE)
+
+        # Restore the shared selection. Document identity determines later budgeted rebuilds.
+        # 恢复共享存储的文件选择，文档身份决定后续带预算的查询是否重建索引。
+        current = self._source_store.snapshot(files, FLOW_SOURCE)
+        if any(doc.error_stage == 'read' for doc in previous.documents.values()):
+            return current
+
+        # Keep the whole fixed batch on edits without putting stale documents back in the store.
+        # 磁盘内容变动时保留整批旧快照，不把旧文档写回共享存储。
+        for path, old in previous.documents.items():
+            new = current.documents[path]
+            if old.sha256 != new.sha256 or old.error_stage != new.error_stage:
+                return previous
+        return current
 
     ## Build a source generation and reset per-query analysis state.
     ## 构建源码生成版本并重置每次查询的分析状态。
