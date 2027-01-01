@@ -14,6 +14,7 @@ import json
 from dataclasses import asdict
 
 from pcresolve.facts.program_facts import FunctionSignature
+from pcresolve.flow.proofs.protocols import syntax_facts
 
 
 NODE_LIMIT = 1000000
@@ -239,7 +240,13 @@ def source_binding(summary, facts, target):
                         issue('callable_instance_binding_budget')
                         break
                     if id(node) not in approved and isinstance(node, (ast.Name, ast.Attribute)):
-                        spelling = ast.unparse(node)
+                        spelling = syntax_facts.binding_name(node)
+                        if spelling is None:
+                            names = syntax_facts.uncertain_bindings(node, analyzer.module_bodies)
+                            if any(k in watched or k in watched_modules for k in names):
+                                issue('callable_instance_visible_write_or_escape', owner, node)
+                            pending.extend((child, node) for child in ast.iter_child_nodes(node))
+                            continue
                         first, dot, rest = spelling.partition('.')
                         qualified = imports.get(first, module + '.' + first) + dot + rest
                         if qualified in watched:

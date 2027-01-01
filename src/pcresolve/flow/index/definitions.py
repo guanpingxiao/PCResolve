@@ -803,7 +803,16 @@ class ClassFactsMixin:
                 return [value] if isinstance(value, FunctionRef) else value if isinstance(value, list) else []
             if not isinstance(expression, (ast.Name, ast.Attribute)):
                 return []
-            name = ast.unparse(expression)
+            name = syntax_facts.binding_name(expression)
+            if name is None:
+                # A possible match may invalidate proof but must never establish an alias.
+                # 未排除的候选只能阻止证明，不能作为已确认的别名。
+                possible = []
+                for key in syntax_facts.uncertain_bindings(expression, self.module_bodies):
+                    candidate = self._class_symbol(key)
+                    possible.extend([candidate[0]] if candidate else method_owner(key))
+                escape(_unique(possible), ref, expression)
+                return []
             first, dot, rest = name.partition('.')
             if first in aliases:
                 imported = aliases[first]
@@ -999,10 +1008,12 @@ class ClassFactsMixin:
                     escape([value for value in exposed(node.value, ref, aliases, held)
                             if value not in target], ref, node)
             if isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)):
-                function = ast.unparse(node.func)
-                first, dot, rest = function.partition('.')
-                imported = aliases.get(first)
-                canonical = imported + dot + rest if isinstance(imported, str) else function
+                function = syntax_facts.binding_name(node.func)
+                canonical = None
+                if function is not None:
+                    first, dot, rest = function.partition('.')
+                    imported = aliases.get(first)
+                    canonical = imported + dot + rest if isinstance(imported, str) else function
                 if canonical in ('setattr', 'delattr', 'builtins.setattr', 'builtins.delattr') and node.args:
                     target = identity(node.args[0], ref, aliases)
                     if target:

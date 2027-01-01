@@ -15,6 +15,70 @@ from types import MappingProxyType
 from pcresolve.facts.import_facts import import_facts
 
 
+## Spell a binding expression without recursively rendering its attribute chain.
+## 迭代提取绑定表达式的属性链，避免递归转换普通限定名。
+#
+#  @param node Name or attribute expression from a binding scan.
+#  @return Compatible spelling, or None for an unrenderable complex root.
+def binding_name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    parts = []
+    while isinstance(node.value, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node.value, ast.Name):
+        parts.extend((node.attr, node.value.id))
+    else:
+        # Keep the first attribute for precedence, parentheses and integer spacing.
+        # 保留最内层属性，由原转换规则处理括号、优先级及数字后的空格。
+        try:
+            parts.append(ast.unparse(node))
+        except (RecursionError, ValueError):
+            return None
+    return '.'.join(reversed(parts))
+
+
+## Bound possible spellings after a complex root failed to render.
+## 复杂根转换失败时，按已知属性后缀限定仍可能匹配的非标准模块名。
+#
+#  @param node Unrenderable attribute expression.
+#  @param modules Indexed module names.
+#  @return Possible qualified names for uncertainty checks only.
+def uncertain_bindings(node, modules):
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    suffix = '.' + '.'.join(reversed(parts))
+    # Import substitution cannot remove delimiters inside a call or subscript.
+    # 首段导入替换不会消除调用或下标的定界符。
+    for module in dict.fromkeys(prefix for name in modules for prefix in _prefixes(name)):
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            digits = module.rpartition('.')[2].rstrip(' ')
+            if not (module.endswith(' ') and digits.isdecimal()
+                    and len(digits) * 4 >= node.value.bit_length()):
+                continue
+        elif module.rpartition('.')[2].isidentifier():
+            continue
+        elif isinstance(node, ast.Call) and not module.endswith(')'):
+            continue
+        elif isinstance(node, ast.Subscript) and not module.endswith(']'):
+            continue
+        yield module + suffix
+
+
+## Yield the module and its namespace parents, including implicit packages.
+## 枚举模块和上层命名空间，包括没有初始化文件的包。
+#
+#  @param module Indexed dotted module name.
+#  @return Nonempty prefixes of that name.
+def _prefixes(module):
+    while module:
+        yield module
+        module = module.rpartition('.')[0]
+
+
 ## A requested syntax walk exceeded its caller's node allowance.
 ## 请求的语法遍历超过调用方允许的节点数量。
 class SyntaxLimit(Exception):
