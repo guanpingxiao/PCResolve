@@ -10,8 +10,10 @@
 import ast
 import copy
 import hashlib
+import heapq
 import json
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
+from operator import itemgetter
 
 from pcresolve.facts.program_facts import FunctionSignature
 from pcresolve.flow.proofs.protocols import syntax_facts
@@ -56,6 +58,188 @@ def finite(node, values):
         if all(item is not None for item in items):
             return {'kind': 'tuple' if isinstance(node, ast.Tuple) else 'list', 'items': items}
     return None
+
+
+## References in traversal order, scoped to one complete source index.
+## 按遍历顺序保存引用，生命周期限于一次成功建立的源码索引。
+@dataclass(frozen=True)
+class _References:
+    records: dict
+    truncated: bool
+    limit: int
+
+
+## Instance-specific permissions and decisions, never stored with reference records.
+## 当前实例的许可和判断，不与引用记录一起缓存。
+@dataclass(frozen=True)
+class _Query:
+    instance: str
+    watched: set
+    approved: set
+    issue: object
+
+    ## Apply the original use rules to one relevant reference.
+    ## 对一条相关引用应用原有的使用规则。
+    #
+    #  @param record Ordered occurrence and parent context.
+    #  @return None.
+    def consider(self, record):
+        _, key, owner, node, direct, nested = record
+        if key in self.watched:
+            if not (key == self.instance and direct):
+                self.issue('callable_instance_visible_write_or_escape', owner, node)
+        elif not nested:
+            self.issue('callable_instance_module_alias_or_escape', owner, node)
+
+
+## Collect possible names bound by literal positional and keyword packs.
+## 收集位置及关键字字面量展开后可能绑定的名称。
+#
+#  @param call Top-level constructor candidate.
+#  @return Potential argument expressions without resolving the call.
+def _arguments(call):
+    for arg in call.args:
+        if isinstance(arg, ast.Starred) and isinstance(arg.value, (ast.Tuple, ast.List)):
+            yield from arg.value.elts
+        else:
+            yield arg
+    for kw in call.keywords:
+        if kw.arg is None and isinstance(kw.value, ast.Dict):
+            yield from kw.value.values
+        else:
+            yield kw.value
+
+
+## Preselect a superset before visiting references that may precede their definitions.
+## 在遍历可能早于定义出现的引用之前预收候选键超集。
+#
+#  @param analyzer Owner of the complete module index.
+#  @return Qualified instance, argument and module keys.
+def _candidate_keys(analyzer):
+    keys = set()
+    for module, bodies in analyzer.module_bodies.items():
+        if len(bodies) != 1:
+            continue
+        for statement in bodies[0][1]:
+            if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                continue
+            if not isinstance(statement.value, ast.Call):
+                continue
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            names = [target.id for target in targets if isinstance(target, ast.Name)]
+            if names:
+                keys.add(module)
+                names.extend(arg.id for arg in _arguments(statement.value)
+                             if isinstance(arg, ast.Name))
+                keys.update(module + '.' + name for name in names)
+    return keys
+
+
+## Walk the original stack once, recording occurrences or checking a single query directly.
+## 沿原栈顺序遍历一次，收集引用或直接检查单次查询。
+#
+#  @param analyzer Current analyzer with its optional cooperative budget.
+#  @param module_ref Source identity supplying the owner type.
+#  @param keys Record lists by candidate key, or the relevant keys for a direct query.
+#  @param query Direct query, or None when collecting shared records.
+#  @return Truncation flag, or None if collection must retry with permissions.
+def _reference_scan(analyzer, module_ref, keys, query=None):
+    ordinal = 0
+    for module, bodies in analyzer.module_bodies.items():
+        for path, body in bodies:
+            owner = type(module_ref)(module, '', path)
+            imports = analyzer.imports.get(module, {})
+            for statement in body:
+                pending = [(statement, None)]
+                while pending:
+                    node, parent = pending.pop()
+                    ordinal += 1
+                    if analyzer._analysis_budget is not None:
+                        analyzer._analysis_budget.checkpoint()
+                    if ordinal > NODE_LIMIT:
+                        return True
+                    pending.extend((child, node) for child in ast.iter_child_nodes(node))
+                    if query is not None and id(node) in query.approved:
+                        continue
+                    if not isinstance(node, (ast.Name, ast.Attribute)):
+                        continue
+                    spelling = syntax_facts.binding_name(node)
+                    if spelling is None:
+                        if query is None:
+                            return None
+                        names = syntax_facts.uncertain_bindings(node, analyzer.module_bodies)
+                        if any(k in keys for k in names):
+                            query.issue('callable_instance_visible_write_or_escape', owner, node)
+                        continue
+                    first, dot, rest = spelling.partition('.')
+                    key = imports.get(first, module + '.' + first) + dot + rest
+                    if key in keys:
+                        direct = isinstance(parent, ast.Call) and parent.func is node
+                        nested = isinstance(parent, ast.Attribute)
+                        item = (ordinal, key, owner, node, direct, nested)
+                        if query is None:
+                            keys[key].append(item)
+                        else:
+                            query.consider(item)
+    return False
+
+
+## Check one instance with original permissions, accounting and interruption order.
+## 按原有许可、计量和中断顺序检查一个实例。
+#
+#  @param analyzer Current analyzer.
+#  @param module_ref Source module identity.
+#  @param keys All watched names and their owning modules.
+#  @param query Current instance permissions and issue sink.
+#  @return Whether the node limit interrupted the scan.
+def _direct(analyzer, module_ref, keys, query):
+    return _reference_scan(analyzer, module_ref, keys, query)
+
+
+## Merge only the requested lists, retaining original visit order and node identity.
+## 仅合并请求的记录列表，保留原访问顺序和节点身份。
+#
+#  @param table Complete records or a prefix with explicit truncation.
+#  @param keys Requested names and modules.
+#  @param query Current instance permissions and issue sink.
+#  @return Whether the original walk was truncated.
+def _project(table, keys, query):
+    for record in heapq.merge(*(table.records[k] for k in keys), key=itemgetter(0)):
+        if id(record[3]) not in query.approved:
+            query.consider(record)
+    return table.truncated
+
+
+## Publish only a fully collected table from the same successful index.
+## 仅在成功索引代次不变且收集正常结束时发布引用表。
+#
+#  @param analyzer Owner of the generation-local table.
+#  @param module_ref Source module identity.
+#  @param keys Required keys for this request.
+#  @param query Per-instance checks, never retained.
+#  @return Whether the scan reached the original fixed limit.
+def _references(analyzer, module_ref, keys, query):
+    if (analyzer._analysis_budget is not None or analyzer._indexed_snapshot is None
+            or getattr(analyzer, '_instance_references_building', False)
+            or len(analyzer.module_bodies.get(module_ref.module, ())) != 1):
+        return _direct(analyzer, module_ref, keys, query)
+    table = analyzer._instance_references
+    if table is None or table.limit != NODE_LIMIT:
+        generation = analyzer._indexed_snapshot
+        analyzer._instance_references_building = True
+        try:
+            records = {key: [] for key in _candidate_keys(analyzer)}
+            if keys <= records.keys():
+                cut = _reference_scan(analyzer, module_ref, records)
+                if (cut is not None and generation is analyzer._indexed_snapshot
+                        and analyzer._analysis_budget is None):
+                    table = _References(records, cut, NODE_LIMIT)
+                    analyzer._instance_references = table
+        finally:
+            analyzer._instance_references_building = False
+    if table is None or table.limit != NODE_LIMIT or not keys <= table.records.keys():
+        return _direct(analyzer, module_ref, keys, query)
+    return _project(table, keys, query)
 
 
 ## Explain a saved source candidate without promoting runtime dispatch.
@@ -224,45 +408,9 @@ def source_binding(summary, facts, target):
         if written == class_ref and attribute in {'__call__', '__init__', '*', '__bases__', '__class__'} | custom | set(state):
             issue(reason, owner, node)
 
-    remaining = NODE_LIMIT
-    for module, bodies in analyzer.module_bodies.items():
-        for path, body in bodies:
-            owner = type(module_ref)(module, '', path)
-            imports = analyzer.imports.get(module, {})
-            for statement in body:
-                pending = [(statement, None)]
-                while pending:
-                    node, parent = pending.pop()
-                    remaining -= 1
-                    if analyzer._analysis_budget is not None:
-                        analyzer._analysis_budget.checkpoint()
-                    if remaining < 0:
-                        issue('callable_instance_binding_budget')
-                        break
-                    if id(node) not in approved and isinstance(node, (ast.Name, ast.Attribute)):
-                        spelling = syntax_facts.binding_name(node)
-                        if spelling is None:
-                            names = syntax_facts.uncertain_bindings(node, analyzer.module_bodies)
-                            if any(k in watched or k in watched_modules for k in names):
-                                issue('callable_instance_visible_write_or_escape', owner, node)
-                            pending.extend((child, node) for child in ast.iter_child_nodes(node))
-                            continue
-                        first, dot, rest = spelling.partition('.')
-                        qualified = imports.get(first, module + '.' + first) + dot + rest
-                        if qualified in watched:
-                            direct_call = (qualified == facts['qualified_name']
-                                           and isinstance(parent, ast.Call) and parent.func is node)
-                            if not direct_call:
-                                issue('callable_instance_visible_write_or_escape', owner, node)
-                        elif qualified in watched_modules and not isinstance(parent, ast.Attribute):
-                            issue('callable_instance_module_alias_or_escape', owner, node)
-                    pending.extend((child, node) for child in ast.iter_child_nodes(node))
-                if remaining < 0:
-                    break
-            if remaining < 0:
-                break
-        if remaining < 0:
-            break
+    query = _Query(facts['qualified_name'], watched, approved, issue)
+    if _references(analyzer, module_ref, watched | watched_modules, query):
+        issue('callable_instance_binding_budget')
     evidence.extend([summary.evidence_at(class_ref, cls)] if cls else [])
     evidence.append(summary.evidence_at(ref, method))
     if len(approved) + (sum(1 for _ in ast.walk(init[1])) if init else 0) > STATE_LIMIT:
