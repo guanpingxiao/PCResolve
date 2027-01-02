@@ -9,6 +9,7 @@
 
 import ast
 import builtins
+import types
 from dataclasses import replace
 
 from pcresolve.flow.proofs.protocols.class_attribute_effects import _ClassEffectLimit
@@ -100,11 +101,29 @@ def _stable_builtin_namespace(analyzer, owner, protected=('property',)):
     key = tuple(sorted(protected))
     if isinstance(cache, dict) and key in cache:
         return cache[key]
+    # Only a guaranteed overflow makes the final stability flag and paths unobservable.
+    # 仅当必然超限时，最终稳定性与路径集合才不会被返回或写入缓存。
+    safe_counts = None
+    counts = getattr(analyzer, '_namespace_node_counts', None)
+    if (counts is not None and analyzer._analysis_budget is None
+            and isinstance(analyzer._runtime_namespace_cache, tuple)
+            and counts[0] > _PROPERTY_NAMESPACE_NODE_LIMIT
+            and type(builtins) is types.ModuleType and '__getattr__' not in vars(builtins)):
+        safe_counts = counts[1]
     paths, inspected, stable = set(), 0, 'builtins' not in analyzer.module_bodies
     for module, bodies in analyzer.module_bodies.items():
         for path, body in bodies:
-            paths.add(path)
             try:
+                # Preserve earlier builtin lookups and scope checks in sensitive files.
+                # 敏感文件仍按原顺序执行内置属性查找和作用域检查。
+                if safe_counts is not None:
+                    nodes_in_file = safe_counts.get(path)
+                    if nodes_in_file is not None:
+                        if nodes_in_file > _PROPERTY_NAMESPACE_NODE_LIMIT - inspected:
+                            raise SyntaxLimit()
+                        inspected += nodes_in_file
+                        continue
+                paths.add(path)
                 syntax = analyzer._syntax_facts(body, _PROPERTY_NAMESPACE_NODE_LIMIT - inspected)
             except SyntaxLimit:
                 raise _ClassEffectLimit()
