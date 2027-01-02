@@ -27,6 +27,9 @@ def writes(analyzer):
     if analyzer._runtime_namespace_cache is not False:
         return analyzer._runtime_namespace_cache
     analyzer._runtime_namespace_cache = None
+    analyzer._namespace_node_counts = None
+    safe_node_counts = {} if analyzer._analysis_budget is None else None
+    total_nodes = 0
     changed, evidence, count = {}, [], [0]
     definitions = {node: ref for ref, node in analyzer.definitions}
     module_names = set(analyzer.module_bodies)
@@ -50,6 +53,7 @@ def writes(analyzer):
     for module, bodies in analyzer.module_bodies.items():
         for path, body in bodies:
             imports, namespaces = {}, {}
+            before, sensitive = count[0], False
             for statement in body:
                 for node in ast.walk(statement):
                     count[0] += 1
@@ -58,6 +62,10 @@ def writes(analyzer):
                     if analyzer._analysis_budget is not None:
                         analyzer._analysis_budget.checkpoint()
                     for fact in import_facts(node):
+                        if safe_node_counts is not None and (
+                                fact.kind == 'import' and fact.name == 'builtins'
+                                or fact.kind == 'from' and fact.module == 'builtins'):
+                            sensitive = True
                         imported = (fact.name if fact.kind == 'import' else resolve_relative_module(
                             module, path.endswith('__init__.py'), fact.module, fact.level)
                             + '.' + fact.name)
@@ -67,6 +75,13 @@ def writes(analyzer):
                                 imported = imported.partition('.')[0]
                                 module_names.add(imported)
                         imports.setdefault(fact.python_binding, set()).add(imported)
+            # Only the first pass matches the syntax walk, including repeated singletons.
+            # 仅首轮与语法遍历口径一致，共享的单例节点也按访问次数计入。
+            if safe_node_counts is not None:
+                file_nodes = count[0] - before
+                total_nodes += file_nodes
+                if not sensitive:
+                    safe_node_counts[path] = file_nodes
             ref_type = type(next(iter(definitions.values()))) if definitions else None
             if ref_type is None:
                 # No source callable can depend on a module-only input set.
@@ -179,6 +194,8 @@ def writes(analyzer):
     # Cache only a completed scan; exhaustion leaves the conservative sentinel.
     # 仅缓存完整扫描；预算耗尽时保留保守的未确认标记。
     result = changed, evidence
+    if safe_node_counts is not None:
+        analyzer._namespace_node_counts = (total_nodes, safe_node_counts)
     analyzer._runtime_namespace_cache = result
     return result
 

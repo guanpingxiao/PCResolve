@@ -122,7 +122,8 @@ class SourceIndexMixin:
         # 源码模板与本次查询已使用的事实分开，仅在同一完整索引且无协作预算时恢复。
         generation_fact_names = ('_scope_fact_cache', '_builtin_scope_cache',
                                  '_builtin_module_cache', '_class_binding_write_template',
-                                 '_class_binding_escape_files', '_instance_references')
+                                 '_class_binding_escape_files', '_instance_references',
+                                 '_namespace_node_counts')
         previous_generation_facts = (
             {name: getattr(self, name) for name in generation_fact_names if hasattr(self, name)}
             if self._analysis_budget is None else {})
@@ -182,6 +183,7 @@ class SourceIndexMixin:
         self._signature_factory_namespace = None
         self._metadata_stdlib_namespace = {}
         self._runtime_namespace_cache = False
+        self._namespace_node_counts = None
         self._supporting_source_hashes = {}
         self._partial_class_namespace_premise = None
         self._module_getattr_cache_premises = None
