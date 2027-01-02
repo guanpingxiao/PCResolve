@@ -15,6 +15,65 @@ from types import MappingProxyType
 from pcresolve.facts.import_facts import import_facts
 
 
+## Replay the interpreter's expression formatting without recursive child dispatch.
+## 复用解释器的表达式格式化规则，迭代调度子节点。
+#
+#  The same formatter owns precedence, quoting and parentheses throughout the walk.
+#  优先级、引号和括号均由同一格式化器处理，避免另写一套语法规则。
+class _BindingUnparser(getattr(ast, '_Unparser', object)):
+
+    ## Defer children in place among the surrounding punctuation.
+    ## 将子节点按原位置暂存在前后标点之间。
+    #
+    #  @param node Expression child or list of children.
+    #  @return None.
+    def traverse(self, node):
+        # The formatter inspects the argument buffer to distinguish "lambda:".
+        # 参数列表须当场展开，否则空参数也会使格式化器插入空格。
+        if isinstance(node, ast.expr):
+            self._source.append(node)
+        else:
+            super().traverse(node)
+
+    ## Expand deferred children in emission order using an explicit stack.
+    ## 使用显式栈按输出次序展开暂存的子节点。
+    #
+    #  @param node Root of the expression.
+    #  @return Spelling, or None if this interpreter lacks the traversal hook.
+    def visit(self, node):
+        if not hasattr(super(), 'traverse'):
+            return None
+        pending = [node]
+        result = []
+        while pending:
+            item = pending.pop()
+            if isinstance(item, str):
+                result.append(item)
+            else:
+                self._source = []
+                super().traverse(item)
+                pending.extend(reversed(self._source))
+        return ''.join(result)
+
+
+## Retry only stack exhaustion, retaining uncertainty for unrenderable literals.
+## 仅对栈耗尽重试，无法转换的字面量仍保留不确定性。
+#
+#  @param node First attribute on a complex root.
+#  @return Compatible spelling or None if it cannot be established.
+def _complex_binding(node):
+    try:
+        return ast.unparse(node)
+    except RecursionError:
+        pass
+    except ValueError:
+        return None
+    try:
+        return _BindingUnparser().visit(node)
+    except (RecursionError, ValueError):
+        return None
+
+
 ## Spell a binding expression without recursively rendering its attribute chain.
 ## 迭代提取绑定表达式的属性链，避免递归转换普通限定名。
 #
@@ -32,10 +91,10 @@ def binding_name(node):
     else:
         # Keep the first attribute for precedence, parentheses and integer spacing.
         # 保留最内层属性，由原转换规则处理括号、优先级及数字后的空格。
-        try:
-            parts.append(ast.unparse(node))
-        except (RecursionError, ValueError):
+        spelling = _complex_binding(node)
+        if spelling is None:
             return None
+        parts.append(spelling)
     return '.'.join(reversed(parts))
 
 
@@ -61,8 +120,15 @@ def uncertain_bindings(node, modules):
                 continue
         elif module.rpartition('.')[2].isidentifier():
             continue
-        elif isinstance(node, ast.Call) and not module.endswith(')'):
-            continue
+        elif isinstance(node, ast.Call):
+            # A first-component alias cannot change the final call's argument list.
+            # 首段别名替换不改变最外层调用是否有实参。
+            empty = not node.args and not node.keywords
+            if not module.endswith(')') or module.endswith('()') != empty:
+                continue
+        elif isinstance(node, (ast.BinOp, ast.BoolOp, ast.UnaryOp, ast.Compare, ast.IfExp)):
+            if not module.endswith(')'):
+                continue
         elif isinstance(node, ast.Subscript) and not module.endswith(']'):
             continue
         yield module + suffix
